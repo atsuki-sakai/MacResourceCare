@@ -3,6 +3,8 @@ import Darwin
 import Foundation
 
 public enum CleanupKind: String, CaseIterable, Codable, Sendable {
+    case rustBuildCache
+    case mergedWorktree
     case packageCache, compilerCache, dockerBuildCache, databaseBackup, gitWorktree, projectBuildCache, dockerImage
 }
 
@@ -26,6 +28,7 @@ public struct CleanupCandidate: Identifiable, Sendable {
 }
 
 private enum Source: Sendable {
+    case rust(RustBuildBatch)
     case file(FileRecord, keeper: FileRecord?)
     case docker(Socket, String)
     case image(Socket, DockerImageCopy)
@@ -76,6 +79,7 @@ extension URL {
 struct FileRecord: Sendable {
     let url: URL
     let stamp: Stamp
+    let allocatedBytes: Int64
     let accessed: Int
 
     init?(_ url: URL) {
@@ -85,6 +89,7 @@ struct FileRecord: Sendable {
               info.st_uid == getuid(), info.st_nlink == 1, info.st_flags & UInt32(SF_DATALESS) == 0,
               info.st_size > 0 else { return nil }
         self.url = url; stamp = Stamp(info); accessed = info.st_atimespec.tv_sec
+        allocatedBytes = info.st_blocks * 512
     }
 
     func old(before cutoff: Int, checkAccess: Bool) -> Bool {
@@ -143,16 +148,22 @@ public struct CleanupEngine: Sendable {
     }
 
     public func scan(kinds: Set<CleanupKind>, minimumAgeDays: Int, backupFolder: URL?) async throws -> [CleanupCandidate] {
-        let cutoff = try Self.cutoff(minimumAgeDays)
+        let cutoff = try Self.cutoff(minimumAgeDays, rust: kinds == [.rustBuildCache])
         var result: [CleanupCandidate] = []
         for kind in CleanupKind.allCases where kinds.contains(kind) {
             try Task.checkCancellation()
             switch kind {
-            case .gitWorktree:
-                let project = try DevelopmentCleanup(projectFolder)
+            case .gitWorktree, .mergedWorktree:
+                let project = try DevelopmentCleanup(projectFolder, otherMergedBranches: kind == .mergedWorktree)
                 for tree in try project.worktrees(cutoff: cutoff) {
                     result.append(CleanupCandidate(kind: kind, title: tree.url.path, bytes: tree.bytes,
                                                    source: .worktree(tree), key: tree.key))
+                }
+            case .rustBuildCache:
+                let rustCutoff = try Self.cutoff(minimumAgeDays, rust: true)
+                for batch in try DevelopmentCleanup(projectFolder).rustBatches(cutoff: rustCutoff) {
+                    result.append(CleanupCandidate(kind: kind, title: batch.title, bytes: batch.bytes,
+                                                   source: .rust(batch), key: batch.key))
                 }
             case .projectBuildCache:
                 for file in try DevelopmentCleanup(projectFolder).buildCache(cutoff: cutoff) {
@@ -196,13 +207,15 @@ public struct CleanupEngine: Sendable {
     }
 
     public func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String {
-        let cutoff = try Self.cutoff(minimumAgeDays)
+        let cutoff = try Self.cutoff(minimumAgeDays, rust: candidate.kind == .rustBuildCache)
         try Task.checkCancellation()
         switch candidate.source {
         case .none:
             throw CleanupError.changed
+        case .rust(let batch):
+            return try DevelopmentCleanup(projectFolder).removeRustBatch(batch, cutoff: cutoff)
         case .worktree(let tree):
-            return try DevelopmentCleanup(projectFolder).remove(tree, cutoff: cutoff)
+            return try DevelopmentCleanup(projectFolder, otherMergedBranches: candidate.kind == .mergedWorktree).remove(tree, cutoff: cutoff)
         case let .image(local, image):
             return try await imageStore(local).remove(image, cutoff: cutoff)
         case let .docker(previous, id):
@@ -237,7 +250,7 @@ public struct CleanupEngine: Sendable {
             case .databaseBackup:
                 valid = parent.physicalPath == backupFolder?.physicalPath
                     && parent.physicalPath == keeper?.url.deletingLastPathComponent().physicalPath
-            case .dockerBuildCache, .dockerImage, .gitWorktree: valid = false
+            case .rustBuildCache, .dockerBuildCache, .dockerImage, .gitWorktree, .mergedWorktree: valid = false
             }
             guard valid, Self.safeDirectory(parent), let fresh = FileRecord(file.url),
                   fresh.stamp == file.stamp, fresh.old(before: cutoff, checkAccess: keeper == nil),
@@ -270,8 +283,10 @@ public struct CleanupEngine: Sendable {
         try trash(file.url)
     }
 
-    private static func cutoff(_ days: Int) throws -> Int {
-        guard (1...3650).contains(days) else { throw CleanupError("保管日数は1〜3650日の範囲で指定してください。") }
+    private static func cutoff(_ days: Int, rust: Bool = false) throws -> Int {
+        if rust {
+            guard (0...365).contains(days) else { throw CleanupError("Rustの保管日数は0〜365日の範囲で指定してください。") }
+        } else if !(1...3650).contains(days) { throw CleanupError("保管日数は1〜3650日の範囲で指定してください。") }
         return Int(Date().timeIntervalSince1970) - days * 86_400
     }
 

@@ -11,7 +11,9 @@ extension CleanupKind {
         case .dockerImage: return "Docker公式イメージ（未使用）"
         case .databaseBackup: return "ローカルDBの重複ダンプ"
         case .gitWorktree: return "不要なGitワークツリー"
+        case .mergedWorktree: return "他のブランチの統合済みワークツリー"
         case .projectBuildCache: return "プロジェクトのビルドキャッシュ"
+        case .rustBuildCache: return "Rustのビルド生成物"
         }
     }
 
@@ -22,9 +24,14 @@ extension CleanupKind {
         case .dockerBuildCache: return "square.stack.3d.up"
         case .dockerImage: return "shippingbox.fill"
         case .databaseBackup: return "externaldrive"
-        case .gitWorktree: return "arrow.triangle.branch"
+        case .gitWorktree, .mergedWorktree: return "arrow.triangle.branch"
         case .projectBuildCache: return "wrench.and.screwdriver"
+        case .rustBuildCache: return "shippingbox"
         }
+    }
+
+    var usesRepository: Bool {
+        self == .gitWorktree || self == .mergedWorktree || self == .projectBuildCache || self == .rustBuildCache
     }
 }
 
@@ -44,10 +51,35 @@ struct Preferences: Codable, Equatable {
     var kinds: Set<CleanupKind> = [.packageCache, .compilerCache]
     var backupFolder: URL?
     var projectFolder: URL?
+    var additionalProjectFolders: [URL] = []
+    var rustDays: Int?
     var provider = AIProvider.codex
 }
 
 extension Preferences {
+    var projectFolders: [URL] {
+        get {
+            var paths = Set<String>()
+            return ([projectFolder].compactMap { $0 } + additionalProjectFolders)
+                .filter { $0.isFileURL && paths.insert($0.standardizedFileURL.path).inserted }
+        }
+        set {
+            projectFolder = newValue.first
+            additionalProjectFolders = Array(newValue.dropFirst())
+        }
+    }
+
+    func age(for kind: CleanupKind) -> Int {
+        kind == .rustBuildCache ? (rustDays ?? days) : days
+    }
+
+    var ageDescription: String {
+        let standard = "\(days)日以上経過した項目"
+        guard kinds.contains(.rustBuildCache), let rustDays, rustDays != days else { return standard }
+        let rust = rustDays == 0 ? "Rust生成物は使用終了後から対象" : "Rust生成物は\(rustDays)日以上"
+        return kinds == [.rustBuildCache] ? rust : "\(standard)（\(rust)）"
+    }
+
     // Stored preferences use GiB. Display and edit disk goals in decimal GB.
     var diskGoalGB: Double {
         get { disk * 1_073_741_824 / 1_000_000_000 }
@@ -67,6 +99,8 @@ extension Preferences {
         kinds = try stored.decode(Set<CleanupKind>.self, forKey: .kinds)
         backupFolder = try stored.decodeIfPresent(URL.self, forKey: .backupFolder)
         projectFolder = try stored.decodeIfPresent(URL.self, forKey: .projectFolder)
+        additionalProjectFolders = try stored.decodeIfPresent([URL].self, forKey: .additionalProjectFolders) ?? []
+        rustDays = try stored.decodeIfPresent(Int.self, forKey: .rustDays)
         provider = try stored.decode(AIProvider.self, forKey: .provider)
     }
 }
@@ -91,7 +125,7 @@ struct HistoryItem: Codable, Identifiable {
     let detail: String
 }
 
-enum PanelTab: String, CaseIterable { case candidates = "掃除候補", jobs = "ジョブ", history = "履歴", settings = "設定" }
+enum PanelTab: String, CaseIterable { case candidates = "掃除候補", jobs = "依頼の目安", history = "履歴", settings = "設定" }
 
 @MainActor
 final class CareModel: ObservableObject {
@@ -106,8 +140,11 @@ final class CareModel: ObservableObject {
     }
     @Published private(set) var sample: ResourceSample
     @Published private(set) var samples: [ResourceSample] = []
+    @Published private(set) var workloadAdvice = WorkloadAdvice.measuring
+    private var measuringWorkload = false
     @Published private(set) var candidates: [CleanupCandidate] = []
     @Published private(set) var scanWarnings: [String] = []
+    @Published private(set) var scannedRepositoryCount: Int?
     @Published var selected: Set<String> = []
     @Published private(set) var scanned = false
     @Published private(set) var busy = false
@@ -118,16 +155,23 @@ final class CareModel: ObservableObject {
     private var policy = ThresholdPolicy()
     private let makeEngine: (URL?) -> any CleanupServicing
     private let reviewer: any CandidateReviewing
+    private let discoverRepositories: @Sendable () async throws -> (repositories: [URL], warnings: [String])
     private let defaults: UserDefaults
     private var task: Task<Void, Never>?
     private var timer: Timer?
+    private var sourceProjects: [String: URL] = [:]
 
     init(defaults: UserDefaults = .standard,
          makeEngine: @escaping (URL?) -> any CleanupServicing = { CleanupEngine(projectFolder: $0) },
-         reviewer: any CandidateReviewing = AIReviewer()) {
+         reviewer: any CandidateReviewing = AIReviewer(),
+         discoverRepositories: @escaping @Sendable () async throws -> (repositories: [URL], warnings: [String]) = {
+             let result = try await RepositoryDiscovery.shared.scan()
+             return (result.repositories, result.warnings)
+         }) {
         self.defaults = defaults
         self.makeEngine = makeEngine
         self.reviewer = reviewer
+        self.discoverRepositories = discoverRepositories
         policy = ThresholdPolicy(lastTrigger: defaults.object(forKey: "lastAutomatic") as? Date)
         prefs = defaults.data(forKey: "preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
         history = defaults.data(forKey: "history.v1").flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) } ?? []
@@ -148,6 +192,14 @@ final class CareModel: ObservableObject {
         sample = reading ?? monitor.sample()
         samples.append(sample)
         if samples.count > 36 { samples.removeFirst() }
+        if reading == nil, !measuringWorkload {
+            measuringWorkload = true
+            let cpu = samples.suffix(3).map(\.cpuPercent)
+            Task {
+                workloadAdvice = await WorkloadAdvice.measure(recentCPUs: cpu)
+                measuringWorkload = false
+            }
+        }
         guard prefs.automatic, !busy, !prefs.kinds.isEmpty else { return }
         if policy.shouldTrigger(sample: sample, cpuThreshold: prefs.cpu, memoryFloorGiB: prefs.memory,
                                 diskFloorGiB: prefs.disk, now: now, cpuEnabled: prefs.cpuEnabled,
@@ -162,7 +214,20 @@ final class CareModel: ObservableObject {
         selected.removeAll()
         candidates.removeAll()
         scanWarnings.removeAll()
+        sourceProjects.removeAll()
+        scannedRepositoryCount = nil
     }
+
+    private func scopes(for kind: CleanupKind, config: Preferences) -> [URL?] {
+        kind.usesRepository ? config.projectFolders.map(Optional.some) : [nil]
+    }
+
+    private func engines(for config: Preferences) -> [URL?: any CleanupServicing] {
+        let folders = Set(config.kinds.flatMap { scopes(for: $0, config: config) })
+        return Dictionary(uniqueKeysWithValues: folders.map { ($0, makeEngine($0)) })
+    }
+
+    func project(for candidate: CleanupCandidate) -> URL? { sourceProjects[candidate.id] }
 
     func runScan(automatic: Bool = false) {
         guard !busy, !prefs.kinds.isEmpty else { return }
@@ -170,22 +235,46 @@ final class CareModel: ObservableObject {
         busy = true
         let config = prefs
         status = automatic ? "閾値に達したため候補を検索中…" : "掃除候補を検索中…"
-        if automatic { log("自動掃除を開始", detail: "\(measurementLine) ／ \(config.days)日以上経過した項目") }
+        if automatic { log("自動掃除を開始", detail: "\(measurementLine) ／ \(config.ageDescription)") }
         task = Task(priority: .utility) {
             defer { busy = false; task = nil }
             do {
-                let engine = makeEngine(config.projectFolder)
-                var groups: [[CleanupCandidate]] = []
-                for kind in CleanupKind.allCases where config.kinds.contains(kind) {
-                    try Task.checkCancellation()
+                var resolved = config
+                if config.kinds.contains(where: { $0.usesRepository }) {
+                    status = "このMacのGitリポジトリを検索中…"
                     do {
-                        let group = try await engine.scan(kinds: [kind], minimumAgeDays: config.days, backupFolder: config.backupFolder)
-                        groups.append(group)
+                        let result = try await discoverRepositories()
+                        try Task.checkCancellation()
+                        resolved.projectFolders = config.projectFolders + result.repositories
+                        scanWarnings.append(contentsOf: result.warnings)
                     } catch {
                         try Task.checkCancellation()
-                        let warning = "\(kind.label) · \(error.localizedDescription)"
-                        scanWarnings.append(warning)
-                        log("対象を検索できませんでした", detail: warning)
+                        scanWarnings.append("リポジトリの自動検出 · \(error.localizedDescription)")
+                    }
+                    scannedRepositoryCount = resolved.projectFolders.count
+                    status = "Gitリポジトリ \(resolved.projectFolders.count)件・掃除候補を確認中…"
+                }
+                let engines = engines(for: resolved)
+                var groups: [[CleanupCandidate]] = []
+                if scannedRepositoryCount == 0 && scanWarnings.isEmpty { groups.append([]) }
+                for kind in CleanupKind.allCases where config.kinds.contains(kind) {
+                    let locations = scopes(for: kind, config: resolved)
+                    for (index, folder) in locations.enumerated() {
+                        try Task.checkCancellation()
+                        if folder != nil { status = "\(kind.label)・リポジトリ \(index + 1) / \(locations.count)件を確認中…" }
+                        guard let engine = engines[folder] else { throw ReviewBatchError.invalidSelection }
+                        do {
+                            let group = try await engine.scan(kinds: [kind], minimumAgeDays: config.age(for: kind), backupFolder: config.backupFolder)
+                            try Task.checkCancellation()
+                            if let folder { for item in group { sourceProjects[item.id] = folder } }
+                            groups.append(group)
+                        } catch {
+                            try Task.checkCancellation()
+                            let location = folder.map { "（\($0.lastPathComponent)）" } ?? ""
+                            let warning = "\(kind.label)\(location) · \(error.localizedDescription)"
+                            scanWarnings.append(warning)
+                            log("対象を検索できませんでした", detail: warning)
+                        }
                     }
                 }
                 try Task.checkCancellation()
@@ -205,14 +294,14 @@ final class CareModel: ObservableObject {
                 } else {
                     status = found.isEmpty ? "掃除候補はありません" : "掃除候補 \(found.count)件"
                 }
-                if !scanWarnings.isEmpty { status += "（検索できなかった対象が\(scanWarnings.count)種類）" }
+                if !scanWarnings.isEmpty { status += "（\(scanWarnings.count)件の検索に失敗）" }
                 if found.isEmpty {
                     let detail = groups.isEmpty
                         ? "選択したすべての対象で検索に失敗したため、候補の有無は不明です。"
-                        : "検索できた対象で、\(config.days)日以上経過し、安全に掃除できると確認した候補は0件でした。"
+                        : "検索条件は\(config.ageDescription)。検索できた範囲で、安全に掃除できる候補は0件でした。"
                     log(status, detail: [detail, diskGoalLine].compactMap { $0 }.joined(separator: " "))
                 } else if automatic {
-                    try await apply(batch, config: config, engine: engine)
+                    try await apply(batch, config: config, engines: engines)
                 }
             } catch { finishWith(error) }
         }
@@ -222,16 +311,17 @@ final class CareModel: ObservableObject {
         guard !busy, !selected.isEmpty, selected.count <= ReviewedCleanup.limit else { return }
         let chosen = candidates.filter { selected.contains($0.id) }
         guard !chosen.isEmpty else { return }
-        let config = prefs
+        var config = prefs
+        config.projectFolders = Array(Set(sourceProjects.values))
         busy = true
         task = Task(priority: .utility) {
             defer { busy = false; task = nil }
-            do { try await apply(chosen, config: config, engine: makeEngine(config.projectFolder)) }
+            do { try await apply(chosen, config: config, engines: engines(for: config)) }
             catch { finishWith(error) }
         }
     }
 
-    private func apply(_ chosen: [CleanupCandidate], config: Preferences, engine: any CleanupServicing) async throws {
+    private func apply(_ chosen: [CleanupCandidate], config: Preferences, engines: [URL?: any CleanupServicing]) async throws {
         status = "\(config.provider.label)で\(chosen.count)件を審査中…"
         var cleaned = 0
         var skipped = 0
@@ -241,7 +331,8 @@ final class CareModel: ObservableObject {
         }, clean: { [self] candidate in
             try Task.checkCancellation()
             status = "掃除中… \(candidate.title)"
-            return try await engine.clean(candidate, minimumAgeDays: config.days, backupFolder: config.backupFolder)
+            guard let engine = engines[sourceProjects[candidate.id]] else { throw ReviewBatchError.invalidSelection }
+            return try await engine.clean(candidate, minimumAgeDays: config.age(for: candidate.kind), backupFolder: config.backupFolder)
         }, record: { [self] candidate, outcome in
             switch outcome {
             case .cleaned(let message):

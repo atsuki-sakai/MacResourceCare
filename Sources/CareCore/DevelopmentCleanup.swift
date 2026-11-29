@@ -13,8 +13,10 @@ struct DevelopmentWorktree: Sendable {
 /// Each action starts from a user-selected primary checkout, never a global list of directories.
 struct DevelopmentCleanup {
     let root: URL
+    private let otherMergedBranches: Bool
 
-    init(_ folder: URL?) throws {
+    init(_ folder: URL?, otherMergedBranches: Bool = false) throws {
+        self.otherMergedBranches = otherMergedBranches
         guard let folder, CleanupEngine.safeDirectory(folder) else {
             throw CleanupError("ローカルの主Gitリポジトリのフォルダを選択してください。")
         }
@@ -25,14 +27,14 @@ struct DevelopmentCleanup {
         }
     }
 
-    private func git(_ directory: URL, _ arguments: [String], input: Data? = nil,
+    func git(_ directory: URL, _ arguments: [String], input: Data? = nil,
                      allowInterruption: Bool = true) throws -> CommandOutput {
         try CommandOutput.run("/usr/bin/git", ["--no-optional-locks", "-c", "core.hooksPath=/dev/null",
             "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.ignoreStat=false",
             "-c", "core.fileMode=true", "-C", directory.path] + arguments, input: input, allowInterruption: allowInterruption)
     }
 
-    private func gitPath(_ directory: URL, _ arguments: [String]) throws -> String? {
+    func gitPath(_ directory: URL, _ arguments: [String]) throws -> String? {
         let result = try git(directory, arguments)
         guard result.code == 0, var path = String(data: result.data, encoding: .utf8), path.last == "\n" else { return nil }
         path.removeLast()
@@ -89,6 +91,23 @@ struct DevelopmentCleanup {
         return entries
     }
 
+    func cargoCheckouts() throws -> [URL] {
+        let common = root.appendingPathComponent(".git").path
+        return try entries().compactMap { entry in
+            let tree = URL(fileURLWithPath: entry.url.physicalPath, isDirectory: true)
+            guard entry.checkout != nil, CleanupEngine.safeDirectory(tree),
+                  try gitPath(tree, ["rev-parse", "--show-toplevel"]) == tree.path,
+                  try gitPath(tree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) == common
+            else { return nil }
+            if tree.path != root.path {
+                guard let path = try gitPath(tree, ["rev-parse", "--absolute-git-dir"]),
+                      URL(fileURLWithPath: path).deletingLastPathComponent().path == common + "/worktrees",
+                      CleanupEngine.safeDirectory(URL(fileURLWithPath: path)) else { return nil }
+            }
+            return tree
+        }
+    }
+
     func worktrees(cutoff: Int) throws -> [DevelopmentWorktree] {
         let entries = try entries()
         var output: [DevelopmentWorktree] = []
@@ -123,9 +142,9 @@ struct DevelopmentCleanup {
 
     private func isEligibleCheckout(_ entry: Entry, primary: Entry) throws -> Bool {
         guard Self.oid(entry.head), let checkout = entry.checkout else { return false }
-        if checkout == .detached { return true }
+        if checkout == .detached { return !otherMergedBranches }
         guard let branch = checkout.branchName,
-              branch.hasPrefix("codex/") || branch.hasPrefix("claude/"),
+              (branch.hasPrefix("codex/") || branch.hasPrefix("claude/")) != otherMergedBranches,
               let primaryBranch = primary.checkout?.branchName, branch != primaryBranch,
               Self.oid(primary.head) else { return false }
         // The branch in the linked checkout would retain its own tip even if it had never been integrated.
@@ -135,6 +154,14 @@ struct DevelopmentCleanup {
 
     private func inspect(_ entry: Entry, entries: [Entry], cutoff: Int) throws -> DevelopmentWorktree? {
         let tree = entry.url
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var codexRoots = [home.appendingPathComponent(".codex/worktrees").physicalPath]
+        if let base = ProcessInfo.processInfo.environment["CODEX_HOME"], base.hasPrefix("/") {
+            codexRoots.append(URL(fileURLWithPath: base).appendingPathComponent("worktrees").physicalPath)
+        }
+        var info = stat()
+        guard !codexRoots.contains(where: { tree.physicalPath.hasPrefix($0 + "/") }),
+              lstat(tree.path, &info) == 0, info.st_mtimespec.tv_sec <= cutoff else { return nil }
         guard let primary = entries.first, entry.checkout != nil, Self.oid(entry.head), tree.physicalPath != root.path,
               CleanupEngine.safeDirectory(tree), !tree.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               !entries.contains(where: { $0.url.physicalPath.hasPrefix(tree.physicalPath + "/") }),
@@ -333,7 +360,7 @@ struct DevelopmentCleanup {
 }
 
 /// Shell-free, bounded subprocesses run with only the environment needed for local reads.
-private struct CommandOutput {
+struct CommandOutput {
     let code: Int32
     let data: Data
     let errors: Data

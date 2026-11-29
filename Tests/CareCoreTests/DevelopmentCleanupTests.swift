@@ -141,6 +141,12 @@ final class DevelopmentCleanupTests: XCTestCase {
         XCTAssertNotEqual(renamed.id, stale.id)
         await refuse(stale)
         for kept in [claude, unmerged, generic, draft] { XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path)) }
+        let otherBranches = try await search(.mergedWorktree)
+        XCTAssertEqual(otherBranches.map(\.title), [generic.physicalPath])
+        let other = try XCTUnwrap(otherBranches.first)
+        _ = try await engine.clean(other, minimumAgeDays: 30, backupFolder: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: generic.path))
+        XCTAssertFalse(try git(main, ["rev-parse", "refs/heads/feature"]).isEmpty)
     }
 
     func testMissingBlobPreventsDeletingWorktreeCopy() async throws {

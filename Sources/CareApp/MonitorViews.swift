@@ -79,11 +79,18 @@ struct MonitorView: View {
                   systemImage: "internaldrive")
                 .font(.callout.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
             Divider()
+            Button { openPanel(.jobs) } label: {
+                HStack {
+                    Label(model.workloadAdvice.title, systemImage: "gauge.with.dots.needle.50percent")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
             HStack {
                 Circle().fill(model.prefs.automatic ? Color.teal : Color.secondary).frame(width: 7, height: 7)
                 Text(model.prefs.automatic ? "自動掃除オン" : "自動掃除オフ")
                 Spacer()
-                Button("ジョブ") { openPanel(.jobs) }.buttonStyle(.link)
                 Button("履歴") { openPanel(.history) }.buttonStyle(.link)
             }
             Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)

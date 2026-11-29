@@ -22,7 +22,7 @@ struct PanelView: View {
             switch model.tab {
             case .settings: SettingsView(model: model)
             case .history: historyView
-            case .jobs: JobPanelView(sample: model.sample)
+            case .jobs: JobPanelView(advice: model.workloadAdvice)
             case .candidates: candidateView
             }
             Divider()
@@ -39,7 +39,7 @@ struct PanelView: View {
             Button("キャンセル", role: .cancel) {}
             Button("審査して掃除") { model.reviewSelected() }
         } message: {
-            Text("\(model.prefs.provider.label)が承認し、実行直前の検査を通過した項目を処理します。キャッシュファイルとダンプはゴミ箱に移動します。Dockerの対象とGitワークツリーは削除します。")
+            Text("\(model.prefs.provider.label)が承認し、実行直前の検査を通過した項目を処理します。Rust生成物・Dockerの対象・Gitワークツリーは直接削除します。他のキャッシュファイルとダンプはゴミ箱に移動します。")
         }
     }
 
@@ -50,8 +50,11 @@ struct PanelView: View {
                 Spacer()
                 Button("候補を検索") { model.runScan() }.disabled(model.busy || model.prefs.kinds.isEmpty)
             }
-            Text("対象期間は\(model.prefs.days)日以上。一度に最大\(ReviewedCleanup.limit)件を審査できます。")
+            Text("\(model.prefs.ageDescription)。一度に最大\(ReviewedCleanup.limit)件を審査できます。")
                 .font(.callout).foregroundStyle(.secondary)
+            if let count = model.scannedRepositoryCount {
+                Text("このMacで検出した主リポジトリ  \(count)件").font(.caption).foregroundStyle(.secondary)
+            }
             if !model.scanWarnings.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(model.scanWarnings, id: \.self) { line in
@@ -85,7 +88,8 @@ struct PanelView: View {
                         Image(systemName: item.kind.icon).foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title).lineLimit(1).truncationMode(.middle).help(item.title)
-                            Text(item.kind.label).font(.caption).foregroundStyle(.secondary)
+                            Text([model.project(for: item)?.lastPathComponent, item.kind.label].compactMap { $0 }.joined(separator: " ／ "))
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Text(item.bytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "容量不明")
@@ -172,9 +176,23 @@ struct SettingsView: View {
                 if model.prefs.kinds.contains(.databaseBackup) {
                     FolderSelection(label: "ダンプ保管フォルダ", folder: $model.prefs.backupFolder)
                 }
-                if !model.prefs.kinds.isDisjoint(with: [.gitWorktree, .projectBuildCache]) {
-                    FolderSelection(label: "主リポジトリ", folder: $model.prefs.projectFolder)
-                    Text("主リポジトリのフォルダを選びます。古く、変更のない作業コピーが対象です。ブランチ付きは codex/・claude/ で始まり、主リポジトリで開いているブランチに統合済みの場合に限ります。削除後もブランチを保持します。ビルドキャッシュはSwiftPMのオブジェクトファイルとCargoの型情報キャッシュを調べます。")
+                if model.prefs.kinds.contains(where: { $0.usesRepository }) {
+                    Label("このMacのローカルGitリポジトリを自動で検索", systemImage: "internaldrive")
+                        .font(.callout)
+                }
+                if model.prefs.kinds.contains(.rustBuildCache) {
+                    Stepper("Rust生成物の保管期間  \(model.prefs.age(for: .rustBuildCache))日",
+                            value: Binding(get: { model.prefs.age(for: .rustBuildCache) }, set: { model.prefs.rustDays = $0 }),
+                            in: 0...365)
+                    Text("主リポジトリと登録済みワークツリーのCargoビルド生成物を検索します。0日にすると、使用を終えた生成物も対象になります。削除した生成物は次のビルドで作り直します。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if model.prefs.kinds.contains(.gitWorktree) {
+                    Text("古く、変更のない作業コピーが対象です。ブランチ付きは codex/・claude/ で始まり、主リポジトリで開いているブランチに統合済みの場合に限ります。削除後もブランチを保持します。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if model.prefs.kinds.contains(.mergedWorktree) {
+                    Text("他の名前のブランチも、主リポジトリで開いているブランチに統合済みで、変更・使用中のファイルがない場合に作業コピーを削除します。ブランチは保持します。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("ファイルはゴミ箱から戻せます。ディスク容量を回収するにはFinderで該当項目を削除してください。Dockerは元のDockerfile・ビルド元ファイル・依存先を使って再ビルドできる場合に有効にしてください。DBは指定フォルダに内容が一致するダンプを1部以上残します。")

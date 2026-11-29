@@ -36,10 +36,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = NSHostingController(rootView: MonitorView(model: model, openPanel: { [weak self] tab in
             self?.openPanel(tab)
         }, quit: { NSApp.terminate(nil) }))
-        subscription = model.$sample.sink { [weak self] sample in
+        subscription = model.$sample.combineLatest(model.$workloadAdvice).sink { [weak self] sample, advice in
             guard let button = self?.item?.button else { return }
-            button.title = " CPU \(CareModel.cpuText(sample.cpuPercent))  空き \(CareModel.capacity(sample.availableMemoryBytes))"
-            button.toolTip = "CPU使用率・空きメモリ ／ クリックで詳細を表示"
+            button.title = " \(advice.shortLabel)  CPU \(CareModel.cpuText(sample.cpuPercent))  空き \(CareModel.capacity(sample.availableMemoryBytes))"
+            button.toolTip = "\(advice.title)\n\(advice.reason)"
         }
         model.startMonitoring()
         if !UserDefaults.standard.bool(forKey: "openedBefore") {

@@ -8,6 +8,8 @@ private actor FakeEngine: CleanupServicing {
     let unavailable: CleanupKind?
     private(set) var scanned: [Set<CleanupKind>] = []
     private(set) var cleaned: [String] = []
+    private(set) var cleanAges: [Int] = []
+    private(set) var scanAges: [Int] = []
 
     init(_ items: [CleanupCandidate], unavailable: CleanupKind? = nil) {
         self.items = items
@@ -16,12 +18,14 @@ private actor FakeEngine: CleanupServicing {
 
     func scan(kinds: Set<CleanupKind>, minimumAgeDays: Int, backupFolder: URL?) async throws -> [CleanupCandidate] {
         scanned.append(kinds)
+        scanAges.append(minimumAgeDays)
         if let unavailable, kinds.contains(unavailable) { throw CocoaError(.fileReadNoPermission) }
         return items.filter { kinds.contains($0.kind) }
     }
 
     func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String {
         cleaned.append(candidate.id)
+        cleanAges.append(minimumAgeDays)
         return "テストで移動を記録"
     }
 }
@@ -243,7 +247,7 @@ final class CareModelTests: XCTestCase {
         let model = CareModel(defaults: defaults, makeEngine: { folder in
             scopes.append(folder)
             return engine
-        }, reviewer: reviewer)
+        }, reviewer: reviewer, discoverRepositories: { ([], []) })
         XCTAssertNil(model.prefs.projectFolder)
         XCTAssertTrue(model.prefs.kinds.isDisjoint(with: [.gitWorktree, .projectBuildCache]))
         model.prefs.projectFolder = repo
@@ -287,5 +291,44 @@ final class CareModelTests: XCTestCase {
         defaults.set(try JSONSerialization.data(withJSONObject: previous), forKey: "preferences.v1")
         let model = CareModel(defaults: defaults, makeEngine: { _ in FakeEngine([]) }, reviewer: FakeReviewer(approved: []))
         XCTAssertEqual(model.prefs, stored)
+    }
+
+    func testMultipleRepositoriesRouteEachCleanupAndOnlyScanGlobalCachesOnce() async {
+        let defaults = makeDefaults()
+        let first = URL(fileURLWithPath: "/fixture/first")
+        let second = URL(fileURLWithPath: "/fixture/second")
+        let a = FakeEngine([item("tree", .gitWorktree)])
+        let b = FakeEngine([item("rust", .rustBuildCache)])
+        let global = FakeEngine([item("brew", .packageCache)])
+        let model = CareModel(defaults: defaults, makeEngine: {
+            $0 == first ? a : $0 == second ? b : global
+        }, reviewer: FakeReviewer(approved: ["tree", "rust", "brew"]), discoverRepositories: { ([first, second, first], []) })
+        model.prefs.kinds = [.gitWorktree, .rustBuildCache, .packageCache]
+        model.prefs.rustDays = 0
+
+        let scan = expectation(description: "両方のリポジトリを検索")
+        let subscription = onIdle(model, scan)
+        model.runScan()
+        await fulfillment(of: [scan], timeout: 10)
+        subscription.cancel()
+        XCTAssertEqual(model.project(for: item("rust", .rustBuildCache)), second)
+        let cleanup = expectation(description: "選んだ項目のリポジトリで処理")
+        let completion = onIdle(model, cleanup)
+        model.reviewSelected()
+        await fulfillment(of: [cleanup], timeout: 10)
+        completion.cancel()
+        let globalScans = await global.scanned
+        let aCleaned = await a.cleaned, bCleaned = await b.cleaned
+        let aAges = await a.cleanAges, bAges = await b.cleanAges
+        let bScannedAges = await b.scanAges
+        XCTAssertEqual(globalScans, [[.packageCache]])
+        XCTAssertEqual(aCleaned, ["tree"])
+        XCTAssertEqual(bCleaned, ["rust"])
+        XCTAssertEqual(aAges, [30])
+        XCTAssertEqual(bAges, [0])
+        XCTAssertEqual(bScannedAges.sorted(), [0, 30])
+        let restored = CareModel(defaults: defaults).prefs
+        XCTAssertTrue(restored.projectFolders.isEmpty)
+        XCTAssertEqual(restored.rustDays, 0)
     }
 }
