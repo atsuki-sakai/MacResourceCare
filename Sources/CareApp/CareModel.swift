@@ -1,0 +1,261 @@
+import AppKit
+import CareCore
+import SwiftUI
+
+extension CleanupKind {
+    var label: String {
+        switch self {
+        case .packageCache: return "Homebrewのダウンロードキャッシュ"
+        case .compilerCache: return "Xcodeのコンパイルキャッシュ"
+        case .dockerBuildCache: return "Dockerの未使用ビルドキャッシュ"
+        case .databaseBackup: return "ローカルDBの重複ダンプ"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .packageCache: return "shippingbox"
+        case .compilerCache: return "hammer"
+        case .dockerBuildCache: return "square.stack.3d.up"
+        case .databaseBackup: return "externaldrive"
+        }
+    }
+}
+
+extension AIProvider {
+    var label: String { self == .claude ? "Claude Code" : "Codex CLI" }
+}
+
+struct Preferences: Codable, Equatable {
+    var automatic = false
+    var cpuEnabled = true
+    var memoryEnabled = true
+    var diskEnabled = false
+    var cpu = 90.0
+    var memory = 1.0
+    var disk = 10.0
+    var days = 30
+    var kinds: Set<CleanupKind> = [.packageCache, .compilerCache]
+    var backupFolder: URL?
+    var provider = AIProvider.codex
+}
+
+extension Preferences {
+    init(from decoder: Decoder) throws {
+        let stored = try decoder.container(keyedBy: CodingKeys.self)
+        automatic = try stored.decode(Bool.self, forKey: .automatic)
+        cpuEnabled = try stored.decodeIfPresent(Bool.self, forKey: .cpuEnabled) ?? true
+        memoryEnabled = try stored.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? true
+        diskEnabled = try stored.decodeIfPresent(Bool.self, forKey: .diskEnabled) ?? false
+        cpu = try stored.decode(Double.self, forKey: .cpu)
+        memory = try stored.decode(Double.self, forKey: .memory)
+        disk = try stored.decode(Double.self, forKey: .disk)
+        days = try stored.decode(Int.self, forKey: .days)
+        kinds = try stored.decode(Set<CleanupKind>.self, forKey: .kinds)
+        backupFolder = try stored.decodeIfPresent(URL.self, forKey: .backupFolder)
+        provider = try stored.decode(AIProvider.self, forKey: .provider)
+    }
+}
+
+protocol CleanupServicing: Sendable {
+    func scan(kinds: Set<CleanupKind>, minimumAgeDays: Int, backupFolder: URL?) async throws -> [CleanupCandidate]
+    func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String
+}
+
+extension CleanupEngine: CleanupServicing {}
+
+protocol CandidateReviewing: Sendable {
+    func approve(_ candidates: [CleanupCandidate], provider: AIProvider) async throws -> Set<String>
+}
+
+extension AIReviewer: CandidateReviewing {}
+
+struct HistoryItem: Codable, Identifiable {
+    var id = UUID()
+    var date = Date()
+    let title: String
+    let detail: String
+}
+
+enum PanelTab: String, CaseIterable { case candidates = "掃除候補", history = "履歴", settings = "設定" }
+
+@MainActor
+final class CareModel: ObservableObject {
+    @Published var prefs: Preferences {
+        didSet {
+            guard oldValue != prefs else { return }
+            if let data = try? JSONEncoder().encode(prefs) { defaults.set(data, forKey: "preferences.v1") }
+            policy = ThresholdPolicy(lastTrigger: defaults.object(forKey: "lastAutomatic") as? Date)
+            task?.cancel()
+            clearCandidates()
+        }
+    }
+    @Published private(set) var sample: ResourceSample
+    @Published private(set) var samples: [ResourceSample] = []
+    @Published private(set) var candidates: [CleanupCandidate] = []
+    @Published private(set) var scanWarnings: [String] = []
+    @Published var selected: Set<String> = []
+    @Published private(set) var scanned = false
+    @Published private(set) var busy = false
+    @Published private(set) var status = "監視中"
+    @Published private(set) var history: [HistoryItem]
+    @Published var tab: PanelTab = .candidates
+    private let monitor = ResourceMonitor()
+    private var policy = ThresholdPolicy()
+    private let engine: any CleanupServicing
+    private let reviewer: any CandidateReviewing
+    private let defaults: UserDefaults
+    private var task: Task<Void, Never>?
+    private var timer: Timer?
+
+    init(defaults: UserDefaults = .standard, engine: any CleanupServicing = CleanupEngine(),
+         reviewer: any CandidateReviewing = AIReviewer()) {
+        self.defaults = defaults
+        self.engine = engine
+        self.reviewer = reviewer
+        policy = ThresholdPolicy(lastTrigger: defaults.object(forKey: "lastAutomatic") as? Date)
+        prefs = defaults.data(forKey: "preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
+        history = defaults.data(forKey: "history.v1").flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) } ?? []
+        sample = monitor.sample()
+    }
+
+    func startMonitoring() {
+        guard timer == nil else { return }
+        let next = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        next.tolerance = 0.3
+        RunLoop.main.add(next, forMode: .common)
+        timer = next
+    }
+
+    func tick(sample reading: ResourceSample? = nil, now: Date = Date()) {
+        sample = reading ?? monitor.sample()
+        samples.append(sample)
+        if samples.count > 36 { samples.removeFirst() }
+        guard prefs.automatic, !busy, !prefs.kinds.isEmpty else { return }
+        if policy.shouldTrigger(sample: sample, cpuThreshold: prefs.cpu, memoryFloorGiB: prefs.memory,
+                                diskFloorGiB: prefs.disk, now: now, cpuEnabled: prefs.cpuEnabled,
+                                memoryEnabled: prefs.memoryEnabled, diskEnabled: prefs.diskEnabled) {
+            defaults.set(now, forKey: "lastAutomatic")
+            runScan(automatic: true)
+        }
+    }
+
+    private func clearCandidates() {
+        scanned = false
+        selected.removeAll()
+        candidates.removeAll()
+        scanWarnings.removeAll()
+    }
+
+    func runScan(automatic: Bool = false) {
+        guard !busy, !prefs.kinds.isEmpty else { return }
+        clearCandidates()
+        busy = true
+        let config = prefs
+        status = automatic ? "閾値に達したため候補を検索中…" : "掃除候補を検索中…"
+        if automatic { log("自動掃除を開始", detail: "\(measurementLine) ／ \(config.days)日以上経過した項目") }
+        task = Task {
+            defer { busy = false; task = nil }
+            do {
+                var found: [CleanupCandidate] = []
+                for kind in CleanupKind.allCases where config.kinds.contains(kind) {
+                    try Task.checkCancellation()
+                    do {
+                        let group = try await engine.scan(kinds: [kind], minimumAgeDays: config.days, backupFolder: config.backupFolder)
+                        found += group
+                    } catch {
+                        try Task.checkCancellation()
+                        let warning = "\(kind.label) · \(error.localizedDescription)"
+                        scanWarnings.append(warning)
+                        log("対象を検索できませんでした", detail: warning)
+                    }
+                }
+                try Task.checkCancellation()
+                candidates = found
+                scanned = true
+                let batch = Array(found.prefix(ReviewedCleanup.limit))
+                selected = Set(batch.map(\.id))
+                status = found.isEmpty ? "掃除候補はありません" : "掃除候補 \(found.count)件"
+                if !scanWarnings.isEmpty { status += "（検索できなかった対象が\(scanWarnings.count)種類）" }
+                if automatic {
+                    if batch.isEmpty { log(status, detail: "自動検索が完了しました。") }
+                    else { try await apply(batch, config: config) }
+                }
+            } catch { finishWith(error) }
+        }
+    }
+
+    func reviewSelected() {
+        guard !busy, !selected.isEmpty, selected.count <= ReviewedCleanup.limit else { return }
+        let chosen = candidates.filter { selected.contains($0.id) }
+        guard !chosen.isEmpty else { return }
+        let config = prefs
+        busy = true
+        task = Task {
+            defer { busy = false; task = nil }
+            do { try await apply(chosen, config: config) }
+            catch { finishWith(error) }
+        }
+    }
+
+    private func apply(_ chosen: [CleanupCandidate], config: Preferences) async throws {
+        status = "\(config.provider.label)で\(chosen.count)件を審査中…"
+        var cleaned = 0
+        var skipped = 0
+        var failed = 0
+        try await ReviewedCleanup.run(candidates: chosen, approve: { [reviewer] batch in
+            try await reviewer.approve(batch, provider: config.provider)
+        }, clean: { [self] candidate in
+            try Task.checkCancellation()
+            status = "掃除中… \(candidate.title)"
+            return try await engine.clean(candidate, minimumAgeDays: config.days, backupFolder: config.backupFolder)
+        }, record: { [self] candidate, outcome in
+            switch outcome {
+            case .cleaned(let message):
+                cleaned += 1
+                log("掃除済み · \(candidate.title)", detail: message)
+            case .skipped:
+                skipped += 1
+                log("AIが見送り · \(candidate.title)", detail: config.provider.label)
+            case .failed(let message):
+                failed += 1
+                log("処理失敗 · \(candidate.title)", detail: message)
+            }
+            candidates.removeAll { $0.id == candidate.id }
+            selected.remove(candidate.id)
+        })
+        status = "掃除 \(cleaned)件・見送り \(skipped)件・失敗 \(failed)件"
+        log("審査完了", detail: "\(config.provider.label) ／ \(status)")
+    }
+
+    private func finishWith(_ error: Error) {
+        if error is CancellationError || Task.isCancelled {
+            status = "処理を中止しました"
+        } else {
+            status = "処理を中断 · \(error.localizedDescription)"
+        }
+        log("処理を中断", detail: status)
+    }
+
+    private func log(_ title: String, detail: String) {
+        history.insert(HistoryItem(title: title, detail: detail), at: 0)
+        history = Array(history.prefix(100))
+        if let data = try? JSONEncoder().encode(history) { defaults.set(data, forKey: "history.v1") }
+    }
+
+    func cancel() { task?.cancel() }
+
+    var measurementLine: String {
+        "CPU \(Self.cpuText(sample.cpuPercent)) ／ 空きメモリ \(Self.capacity(sample.availableMemoryBytes)) ／ 空きディスク \(Self.capacity(sample.freeDiskBytes))"
+    }
+
+    static func cpuText(_ value: Double?) -> String {
+        value.map { String(format: "%.0f%%", $0) } ?? "—"
+    }
+
+    static func capacity(_ bytes: UInt64?) -> String {
+        bytes.map { String(format: "%.1f GiB", Double($0) / 1_073_741_824) } ?? "—"
+    }
+}

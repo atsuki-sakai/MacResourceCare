@@ -1,0 +1,199 @@
+import CareCore
+import Combine
+import XCTest
+@testable import CareApp
+
+private actor FakeEngine: CleanupServicing {
+    let items: [CleanupCandidate]
+    let unavailable: CleanupKind?
+    private(set) var scanned: [Set<CleanupKind>] = []
+    private(set) var cleaned: [String] = []
+
+    init(_ items: [CleanupCandidate], unavailable: CleanupKind? = nil) {
+        self.items = items
+        self.unavailable = unavailable
+    }
+
+    func scan(kinds: Set<CleanupKind>, minimumAgeDays: Int, backupFolder: URL?) async throws -> [CleanupCandidate] {
+        scanned.append(kinds)
+        if let unavailable, kinds.contains(unavailable) { throw CocoaError(.fileReadNoPermission) }
+        return items.filter { kinds.contains($0.kind) }
+    }
+
+    func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String {
+        cleaned.append(candidate.id)
+        return "テストで移動を記録"
+    }
+}
+
+private actor FakeReviewer: CandidateReviewing {
+    let approved: Set<String>
+    let started: XCTestExpectation?
+    private var pending: CheckedContinuation<Void, Never>?
+    private(set) var reviewed: [[String]] = []
+    private(set) var providers: [AIProvider] = []
+
+    init(approved: Set<String>, started: XCTestExpectation? = nil) {
+        self.approved = approved
+        self.started = started
+    }
+
+    func approve(_ candidates: [CleanupCandidate], provider: AIProvider) async throws -> Set<String> {
+        reviewed.append(candidates.map(\.id))
+        providers.append(provider)
+        if let started {
+            await withCheckedContinuation { continuation in
+                pending = continuation
+                started.fulfill()
+            }
+        }
+        return approved
+    }
+
+    func finishReview() {
+        pending?.resume()
+        pending = nil
+    }
+}
+
+@MainActor
+final class CareModelTests: XCTestCase {
+    private let highCPU = ResourceSample(cpuPercent: 95, availableMemoryBytes: 8 << 30, freeDiskBytes: 100 << 30)
+    private let start = Date(timeIntervalSince1970: 1_900_000_000)
+
+    private func makeDefaults() -> UserDefaults {
+        let name = "MacResourceCare-tests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    private func item(_ id: String, _ kind: CleanupKind = .packageCache) -> CleanupCandidate {
+        CleanupCandidate(id: id, kind: kind, title: id, bytes: 4096)
+    }
+
+    private func tick(_ model: CareModel, seconds: Int, sample: ResourceSample? = nil) {
+        model.tick(sample: sample ?? highCPU, now: start.addingTimeInterval(Double(seconds)))
+    }
+
+    private func onIdle(_ model: CareModel, _ waiting: XCTestExpectation) -> AnyCancellable {
+        model.$busy.dropFirst().filter { !$0 }.prefix(1).sink { _ in waiting.fulfill() }
+    }
+
+    func testAutomaticTriggersAtThirtySecondsAndContinuesAfterOneCategoryFails() async {
+        let defaults = makeDefaults()
+        let engine = FakeEngine([item("old", .compilerCache), item("keep", .compilerCache)], unavailable: .packageCache)
+        let reviewer = FakeReviewer(approved: ["old"])
+        let model = CareModel(defaults: defaults, engine: engine, reviewer: reviewer)
+        XCTAssertFalse(model.prefs.automatic)
+        XCTAssertTrue(model.prefs.cpuEnabled)
+        XCTAssertTrue(model.prefs.memoryEnabled)
+        XCTAssertFalse(model.prefs.diskEnabled)
+        for seconds in stride(from: 0, through: 60, by: 5) { tick(model, seconds: seconds) }
+        XCTAssertNil(defaults.object(forKey: "lastAutomatic"))
+        XCTAssertTrue(model.history.isEmpty)
+
+        model.prefs.automatic = true
+        for seconds in stride(from: 100, to: 130, by: 5) { tick(model, seconds: seconds) }
+        let before = await engine.scanned
+        XCTAssertTrue(before.isEmpty)
+        XCTAssertFalse(model.busy)
+        let done = expectation(description: "自動掃除が完了")
+        let subscription = onIdle(model, done)
+        tick(model, seconds: 130)
+        XCTAssertTrue(model.busy)
+        await fulfillment(of: [done], timeout: 10)
+        subscription.cancel()
+
+        let scanned = await engine.scanned
+        let reviewed = await reviewer.reviewed
+        let cleaned = await engine.cleaned
+        XCTAssertEqual(scanned, [[.packageCache], [.compilerCache]])
+        XCTAssertEqual(reviewed, [["old", "keep"]])
+        XCTAssertEqual(cleaned, ["old"])
+        XCTAssertEqual(model.scanWarnings.count, 1)
+        XCTAssertTrue(model.history.contains { $0.title.contains("検索できませんでした") })
+        XCTAssertTrue(model.history.contains { $0.title == "AIが見送り · keep" })
+        XCTAssertTrue(model.history.contains { $0.title == "掃除済み · old" })
+        let restored = CareModel(defaults: defaults, engine: engine, reviewer: reviewer)
+        XCTAssertEqual(restored.history.map(\.id), model.history.map(\.id))
+        for seconds in stride(from: 135, through: 170, by: 5) { tick(restored, seconds: seconds) }
+        XCTAssertFalse(restored.busy)
+        XCTAssertEqual(restored.history.count, model.history.count)
+    }
+
+    func testManualReviewOnlySeesSelection() async {
+        let engine = FakeEngine([item("picked"), item("untouched")])
+        let reviewer = FakeReviewer(approved: ["picked"])
+        let model = CareModel(defaults: makeDefaults(), engine: engine, reviewer: reviewer)
+        model.prefs.kinds = [.packageCache]
+        model.prefs.provider = .claude
+        let scanned = expectation(description: "候補一覧を表示")
+        let scanSubscription = onIdle(model, scanned)
+        model.runScan()
+        await fulfillment(of: [scanned], timeout: 10)
+        scanSubscription.cancel()
+        let scannedCleaned = await engine.cleaned
+        let scannedReviewed = await reviewer.reviewed
+        XCTAssertTrue(scannedCleaned.isEmpty)
+        XCTAssertTrue(scannedReviewed.isEmpty)
+        model.selected = ["picked"]
+        let done = expectation(description: "選択した候補の処理が完了")
+        let subscription = onIdle(model, done)
+        model.reviewSelected()
+        await fulfillment(of: [done], timeout: 10)
+        subscription.cancel()
+        let reviewed = await reviewer.reviewed
+        let providers = await reviewer.providers
+        let cleaned = await engine.cleaned
+        XCTAssertEqual(reviewed, [["picked"]])
+        XCTAssertEqual(providers, [.claude])
+        XCTAssertEqual(cleaned, ["picked"])
+        XCTAssertEqual(model.candidates.map(\.id), ["untouched"])
+    }
+
+    func testDisablingAutomationWhileReviewingPreventsCleanup() async {
+        let started = expectation(description: "AI審査が開始")
+        let done = expectation(description: "中断を記録")
+        let engine = FakeEngine([item("selected")])
+        let reviewer = FakeReviewer(approved: ["selected"], started: started)
+        let model = CareModel(defaults: makeDefaults(), engine: engine, reviewer: reviewer)
+        let subscription = onIdle(model, done)
+        model.prefs.automatic = true
+        for seconds in stride(from: 0, through: 30, by: 5) { tick(model, seconds: seconds) }
+        await fulfillment(of: [started], timeout: 10)
+        model.prefs.automatic = false
+        await reviewer.finishReview()
+        await fulfillment(of: [done], timeout: 10)
+        subscription.cancel()
+        let cleaned = await engine.cleaned
+        XCTAssertTrue(cleaned.isEmpty)
+        XCTAssertTrue(model.history.contains { $0.title == "処理を中断" })
+    }
+
+    func testDisabledTriggersDoNotRun() {
+        let model = CareModel(defaults: makeDefaults(), engine: FakeEngine([]), reviewer: FakeReviewer(approved: []))
+        model.prefs.automatic = true
+        model.prefs.cpuEnabled = false
+        model.prefs.memoryEnabled = false
+        let poor = ResourceSample(cpuPercent: 100, availableMemoryBytes: 0, freeDiskBytes: 0)
+        for seconds in stride(from: 0, through: 60, by: 5) { tick(model, seconds: seconds, sample: poor) }
+        XCTAssertFalse(model.busy)
+        XCTAssertTrue(model.history.isEmpty)
+    }
+
+    func testLoadingOlderPreferencesPreservesChosenSettings() throws {
+        var stored = Preferences()
+        stored.automatic = true
+        stored.memory = 3
+        stored.provider = .claude
+        stored.kinds = [.dockerBuildCache]
+        let encoded = try JSONEncoder().encode(stored)
+        var previous = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        for key in ["cpuEnabled", "memoryEnabled", "diskEnabled"] { previous.removeValue(forKey: key) }
+        let defaults = makeDefaults()
+        defaults.set(try JSONSerialization.data(withJSONObject: previous), forKey: "preferences.v1")
+        let model = CareModel(defaults: defaults, engine: FakeEngine([]), reviewer: FakeReviewer(approved: []))
+        XCTAssertEqual(model.prefs, stored)
+    }
+}
