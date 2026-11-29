@@ -58,21 +58,21 @@ final class DevelopmentCleanupTests: XCTestCase {
         return location
     }
 
-    private func backdate(_ url: URL) throws {
-        let old = timeval(tv_sec: Int(Date().timeIntervalSince1970) - 40 * 86400, tv_usec: 0)
+    private func backdate(_ url: URL, hours: Int = 40 * 24) throws {
+        let old = timeval(tv_sec: Int(Date().timeIntervalSince1970) - hours * 3600, tv_usec: 0)
         XCTAssertEqual(utimes(url.path, [old, old]), 0)
     }
 
-    private func age(_ tree: URL) throws {
+    private func age(_ tree: URL, hours: Int = 40 * 24) throws {
         let admin = URL(fileURLWithPath: try git(tree, ["rev-parse", "--absolute-git-dir"]))
-        try ageDirectory(tree)
-        try ageDirectory(admin)
+        try ageDirectory(tree, hours: hours)
+        try ageDirectory(admin, hours: hours)
     }
 
-    private func ageDirectory(_ directory: URL) throws {
+    private func ageDirectory(_ directory: URL, hours: Int = 40 * 24) throws {
         let entries = try XCTUnwrap(FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil))
-        for case let url as URL in entries { try backdate(url) }
-        try backdate(directory)
+        for case let url as URL in entries { try backdate(url, hours: hours) }
+        try backdate(directory, hours: hours)
     }
 
     private func search(_ kind: CleanupKind) async throws -> [CleanupCandidate] {
@@ -100,6 +100,30 @@ final class DevelopmentCleanupTests: XCTestCase {
         try git(main, ["worktree", "add", "--detach", unused.path, commit])
         XCTAssertEqual(try String(contentsOf: unused.appendingPathComponent("file.txt")), sample)
         await refuse(item)
+    }
+
+    func testImmediateWorktreeRequiresThreeHoursAndIntegratedHead() async throws {
+        let eligible = try tree("integrated")
+        let recent = try tree("recent")
+        let unmerged = try tree("unmerged")
+        try git(unmerged, ["switch", "-c", "not-integrated"])
+        try write("file.txt", "unique\n", directory: unmerged)
+        try git(unmerged, ["commit", "-am", "local only"])
+        try git(unmerged, ["switch", "--detach", "HEAD"])
+        try age(eligible, hours: 4)
+        try age(recent, hours: 2)
+        try age(unmerged, hours: 4)
+        let kinds: Set<CleanupKind> = [.gitWorktree, .mergedWorktree]
+        let routine = try await engine.scan(kinds: kinds, minimumAgeDays: 7, backupFolder: nil)
+        XCTAssertTrue(routine.isEmpty)
+        let candidates = try await engine.scan(kinds: kinds, minimumAgeDays: 0, backupFolder: nil)
+        XCTAssertEqual(candidates.map(\.title), [eligible.physicalPath])
+        let item = try XCTUnwrap(candidates.first)
+        _ = try await engine.clean(item, minimumAgeDays: 0, backupFolder: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: eligible.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unmerged.path))
+        XCTAssertEqual(try String(contentsOf: unmerged.appendingPathComponent("file.txt")), "unique\n")
     }
 
     func testOnlyMergedGeneratedBranchesAreCandidatesAndRemovalKeepsTheRef() async throws {

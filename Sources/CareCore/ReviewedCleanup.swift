@@ -18,6 +18,7 @@ public struct ReviewedCleanup: Sendable {
     public static func run(
         candidates: [CleanupCandidate],
         approve: ([CleanupCandidate]) async throws -> Set<String>,
+        shouldContinue: () throws -> Bool = { true },
         clean: (CleanupCandidate) async throws -> String,
         record: (CleanupCandidate, CleanupOutcome) async -> Void
     ) async throws {
@@ -32,6 +33,7 @@ public struct ReviewedCleanup: Sendable {
         guard approved.isSubset(of: ids) else { throw ReviewBatchError.invalidSelection }
         for candidate in candidates {
             try Task.checkCancellation()
+            guard try shouldContinue() else { return }
             guard approved.contains(candidate.id) else {
                 await record(candidate, .skipped)
                 continue

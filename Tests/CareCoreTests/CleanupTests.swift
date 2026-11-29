@@ -96,6 +96,50 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(rescanned.isEmpty)
     }
 
+    func testImmediateCachesRequireKnownFormatsAndDeleteOnlyAfterMatchingScan() async throws {
+        let candidateFile = brew.appendingPathComponent(bottle)
+        try Data([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff, 1]).write(to: candidateFile)
+        let invalidFile = try fixture(brew, String(repeating: "a", count: 64) + String(bottle.dropFirst(64)), days: 0)
+        let moduleDir = modules.appendingPathComponent("ABCDE123")
+        try FileManager.default.createDirectory(at: moduleDir, withIntermediateDirectories: false)
+        let module = try fixture(moduleDir, "UIKit-ABC123.pcm", "CPCHfixture", days: 0)
+        try fixture(moduleDir, "Foundation-ABC123.pcm", "arbitrary", days: 0)
+        let kinds: Set<CleanupKind> = [.packageCache, .compilerCache]
+
+        let ordinary = try await engine.scan(kinds: kinds, minimumAgeDays: 7, backupFolder: nil)
+        XCTAssertTrue(ordinary.isEmpty)
+        let immediate = try await engine.scan(kinds: kinds, minimumAgeDays: 0, backupFolder: nil)
+        XCTAssertEqual(Set(immediate.map(\.kind)), kinds)
+        XCTAssertEqual(immediate.count, 2)
+
+        let package = try XCTUnwrap(immediate.first { $0.kind == .packageCache })
+        let handle = try FileHandle(forReadingFrom: candidateFile)
+        do {
+            _ = try await engine.clean(package, minimumAgeDays: 0, backupFolder: nil)
+            XCTFail("使用中のファイルを削除しました")
+        } catch {}
+        try handle.close()
+        for item in immediate {
+            let result = try await engine.clean(item, minimumAgeDays: 0, backupFolder: nil)
+            XCTAssertTrue(result.contains("削除"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: candidateFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: module.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: invalidFile.path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: localTrash.path).isEmpty)
+
+        try Data([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff, 1]).write(to: candidateFile)
+        let old = timeval(tv_sec: Int(Date().timeIntervalSince1970) - 86400 * 8, tv_usec: 0)
+        XCTAssertEqual(utimes(candidateFile.path, [old, old]), 0)
+        let normal = try await engine.scan(kinds: [.packageCache], minimumAgeDays: 7, backupFolder: nil)
+        let normalCandidate = try XCTUnwrap(normal.first)
+        do {
+            _ = try await engine.clean(normalCandidate, minimumAgeDays: 0, backupFolder: nil)
+            XCTFail("通常の候補を即時削除に使いました")
+        } catch {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: candidateFile.path))
+    }
+
     func testOnlyByteIdenticalKnownDumpsCanMoveAndNewestSurvivesRetry() async throws {
         let sql = "--\n-- PostgreSQL database dump\n--\nSELECT 'example';"
         let oldest = try fixture(backups, "old.sql", sql, days: 60)
@@ -159,28 +203,37 @@ final class CleanupTests: XCTestCase {
         let id = "abcdefghijk01234567890xyz"
         let row: [String: Any] = ["ID": id, "Type": "regular", "InUse": false, "Shared": false, "Size": 1024,
                                  "CreatedAt": "2020-11-20T10:00:00Z", "LastUsedAt": "2021-11-20T11:31:04.215765Z"]
+        let recent = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600))
         let unsafeRows = [["Type": "exec.cachemount"], ["InUse": true], ["Shared": true],
-                          ["LastUsedAt": "2099-01-01T00:00:00Z"], ["ID": "not.a.valid.identifier"]]
+                          ["LastUsedAt": "2099-01-01T00:00:00Z"], ["ID": "not.a.valid.identifier"],
+                          ["ID": "abcdefghijk99999999", "LastUsedAt": recent]]
         let data = try JSONSerialization.data(withJSONObject: ["BuildCache": [row] + unsafeRows.map { row.merging($0) { _, b in b } }])
-        engine = makeEngine { path, method, url in
-            XCTAssertEqual(path, socket)
-            if method == "GET" {
-                XCTAssertEqual(url.absoluteString, "http://localhost/v1.44/system/df?type=build-cache")
-                return data
+        func testEngine(until: String) -> CleanupEngine {
+            makeEngine { path, method, url in
+                XCTAssertEqual(path, socket)
+                if method == "GET" {
+                    XCTAssertEqual(url.absoluteString, "http://localhost/v1.44/system/df?type=build-cache")
+                    return data
+                }
+                XCTAssertEqual(method, "POST")
+                XCTAssertEqual(url.path, "/v1.44/build/prune")
+                let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+                XCTAssertEqual(items.first { $0.name == "all" }?.value, "false")
+                let filters = try XCTUnwrap(items.first { $0.name == "filters" }?.value)
+                XCTAssertEqual(try JSONDecoder().decode([String: [String]].self, from: Data(filters.utf8)),
+                               ["until": [until], "type": ["regular"], "private": [], "id": ["^" + id + "$"]])
+                return try JSONSerialization.data(withJSONObject: ["CachesDeleted": [id], "SpaceReclaimed": 1024])
             }
-            XCTAssertEqual(method, "POST")
-            XCTAssertEqual(url.path, "/v1.44/build/prune")
-            let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
-            XCTAssertEqual(items.first { $0.name == "all" }?.value, "false")
-            let filters = try XCTUnwrap(items.first { $0.name == "filters" }?.value)
-            XCTAssertEqual(try JSONDecoder().decode([String: [String]].self, from: Data(filters.utf8)),
-                           ["until": ["720h"], "type": ["regular"], "private": [], "id": ["^" + id + "$"]])
-            return try JSONSerialization.data(withJSONObject: ["CachesDeleted": [id], "SpaceReclaimed": 1024])
         }
+        engine = testEngine(until: "720h")
         let items = try await scan(.dockerBuildCache)
         XCTAssertEqual(items.count, 1)
         let item = try XCTUnwrap(items.first)
         _ = try await engine.clean(item, minimumAgeDays: 30, backupFolder: nil)
+        engine = testEngine(until: "24h")
+        let immediate = try await engine.scan(kinds: [.dockerBuildCache], minimumAgeDays: 0, backupFolder: nil)
+        XCTAssertEqual(immediate.map(\.id), items.map(\.id))
+        _ = try await engine.clean(try XCTUnwrap(immediate.first), minimumAgeDays: 0, backupFolder: nil)
         let active = try JSONSerialization.data(withJSONObject: ["BuildCache": [row.merging(["InUse": true]) { _, b in b }]])
         engine = makeEngine { _, method, _ in
             XCTAssertEqual(method, "GET")

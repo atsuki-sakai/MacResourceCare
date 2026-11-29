@@ -26,6 +26,27 @@ public struct CleanupCandidate: Identifiable, Sendable {
         self.kind = kind; self.title = title; self.bytes = bytes; self.source = source
     }
 
+    /// Files on a different volume do not contribute to the goal measured at the home directory.
+    /// Docker reports its own storage usage; the caller measures actual host space after the operation.
+    public var contributesToHomeDisk: Bool {
+        let device: dev_t
+        switch source {
+        case .file(let file, _, _):
+            device = file.stamp.device
+        case .rust(let batch):
+            guard let file = batch.files.first else { return false }
+            device = file.stamp.device
+        case .worktree(let tree):
+            var info = stat()
+            guard lstat(tree.url.physicalPath, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return false }
+            device = info.st_dev
+        case .docker, .image, nil:
+            return true
+        }
+        var home = stat()
+        return fstatat(AT_FDCWD, FileManager.default.homeDirectoryForCurrentUser.path, &home, 0) == 0 && device == home.st_dev
+    }
+
     public static func redundantBuildCacheIDs(in candidates: [Self]) -> Set<String> {
         guard candidates.contains(where: { $0.kind == .projectBuildCache }) else { return [] }
         let rustPaths = Set(candidates.flatMap { candidate -> [String] in
@@ -33,7 +54,7 @@ public struct CleanupCandidate: Identifiable, Sendable {
             return batch.files.map { $0.url.physicalPath }
         })
         return Set(candidates.compactMap { candidate in
-            guard candidate.kind == .projectBuildCache, case .file(let file, _) = candidate.source,
+            guard candidate.kind == .projectBuildCache, case .file(let file, _, _) = candidate.source,
                   rustPaths.contains(file.url.physicalPath) else { return nil }
             return candidate.id
         })
@@ -42,7 +63,7 @@ public struct CleanupCandidate: Identifiable, Sendable {
 
 private enum Source: Sendable {
     case rust(RustBuildBatch)
-    case file(FileRecord, keeper: FileRecord?)
+    case file(FileRecord, keeper: FileRecord?, direct: Bool)
     case docker(Socket, String)
     case image(Socket, DockerImageCopy)
     case worktree(DevelopmentWorktree)
@@ -161,20 +182,25 @@ public struct CleanupEngine: Sendable {
     }
 
     public func scan(kinds: Set<CleanupKind>, minimumAgeDays: Int, backupFolder: URL?) async throws -> [CleanupCandidate] {
-        let cutoff = try Self.cutoff(minimumAgeDays, rust: kinds == [.rustBuildCache])
+        let now = Int(Date().timeIntervalSince1970)
+        let cutoffs = try kinds.reduce(into: [CleanupKind: Int]()) {
+            $0[$1] = try Self.cutoff(minimumAgeDays, kind: $1, now: now)
+        }
         var result: [CleanupCandidate] = []
-        for kind in CleanupKind.allCases where kinds.contains(kind) {
+        for kind in CleanupKind.allCases {
+            guard let cutoff = cutoffs[kind] else { continue }
             try Task.checkCancellation()
+            let direct = minimumAgeDays == 0
             switch kind {
             case .gitWorktree, .mergedWorktree:
-                let project = try DevelopmentCleanup(projectFolder, otherMergedBranches: kind == .mergedWorktree)
+                let project = try DevelopmentCleanup(projectFolder, otherMergedBranches: kind == .mergedWorktree,
+                                                     requireMergedDetached: minimumAgeDays == 0)
                 for tree in try project.worktrees(cutoff: cutoff) {
                     result.append(CleanupCandidate(kind: kind, title: tree.url.path, bytes: tree.bytes,
                                                    source: .worktree(tree), key: tree.key))
                 }
             case .rustBuildCache:
-                let rustCutoff = try Self.cutoff(minimumAgeDays, rust: true)
-                for batch in try DevelopmentCleanup(projectFolder).rustBatches(cutoff: rustCutoff) {
+                for batch in try DevelopmentCleanup(projectFolder).rustBatches(cutoff: cutoff) {
                     result.append(CleanupCandidate(kind: kind, title: batch.title, bytes: batch.bytes,
                                                    source: .rust(batch), key: batch.key))
                 }
@@ -184,16 +210,20 @@ public struct CleanupEngine: Sendable {
                 }
             case .packageCache:
                 for url in try Self.children(brew, optional: true) where Self.bottleName(url.lastPathComponent) {
-                    if let file = FileRecord(url), file.old(before: cutoff, checkAccess: true) {
-                        result.append(Self.candidate(kind, file: file))
+                    try Task.checkCancellation()
+                    if let file = FileRecord(url), file.old(before: cutoff, checkAccess: true),
+                       let candidate = try Self.cacheCandidate(kind, file: file, direct: direct) {
+                        result.append(candidate)
                     }
                 }
             case .compilerCache:
                 for folder in try Self.children(modules, optional: true)
                     where Self.matches(folder.lastPathComponent, #"^[A-Z0-9]{5,32}$"#) && Self.safeDirectory(folder) {
                     for url in try Self.children(folder, optional: true) where Self.moduleName(url.lastPathComponent) {
-                        if let file = FileRecord(url), file.old(before: cutoff, checkAccess: true) {
-                            result.append(Self.candidate(kind, file: file))
+                        try Task.checkCancellation()
+                        if let file = FileRecord(url), file.old(before: cutoff, checkAccess: true),
+                           let candidate = try Self.cacheCandidate(kind, file: file, direct: direct) {
+                            result.append(candidate)
                         }
                     }
                 }
@@ -221,7 +251,7 @@ public struct CleanupEngine: Sendable {
     }
 
     public func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String {
-        let cutoff = try Self.cutoff(minimumAgeDays, rust: candidate.kind == .rustBuildCache)
+        let cutoff = try Self.cutoff(minimumAgeDays, kind: candidate.kind, now: Int(Date().timeIntervalSince1970))
         try Task.checkCancellation()
         switch candidate.source {
         case .none:
@@ -229,7 +259,8 @@ public struct CleanupEngine: Sendable {
         case .rust(let batch):
             return try DevelopmentCleanup(projectFolder).removeRustBatch(batch, cutoff: cutoff)
         case .worktree(let tree):
-            return try DevelopmentCleanup(projectFolder, otherMergedBranches: candidate.kind == .mergedWorktree).remove(tree, cutoff: cutoff)
+            return try DevelopmentCleanup(projectFolder, otherMergedBranches: candidate.kind == .mergedWorktree,
+                                          requireMergedDetached: minimumAgeDays == 0).remove(tree, cutoff: cutoff)
         case let .image(local, image):
             return try await imageStore(local).remove(image, cutoff: cutoff)
         case let .docker(previous, id):
@@ -237,7 +268,8 @@ public struct CleanupEngine: Sendable {
             guard current == previous, try dockerRecords(socket: current, cutoff: cutoff).contains(where: { $0.ID == id })
             else { throw CleanupError.changed }
             // Moby treats the id selector as a regular expression. Anchor the opaque ID.
-            let filters = ["id": ["^" + id + "$"], "type": ["regular"], "private": [], "until": ["\(minimumAgeDays * 24)h"]]
+            let filters = ["id": ["^" + id + "$"], "type": ["regular"], "private": [],
+                           "until": ["\(max(1, minimumAgeDays) * 24)h"]]
             let json = try JSONEncoder().encode(filters)
             var endpoint = URLComponents(string: "http://localhost/v1.44/build/prune")!
             endpoint.queryItems = [URLQueryItem(name: "all", value: "false"),
@@ -250,7 +282,9 @@ public struct CleanupEngine: Sendable {
             }
             return "ビルドキャッシュを削除（Docker報告 " +
                 ByteCountFormatter.string(fromByteCount: report.SpaceReclaimed, countStyle: .file) + "）"
-        case let .file(file, keeper):
+        case let .file(file, keeper, direct):
+            // A candidate previewed as a Trash move cannot authorize a direct deletion.
+            guard direct == (minimumAgeDays == 0) else { throw CleanupError.changed }
             let parent = file.url.deletingLastPathComponent()
             let valid: Bool
             switch candidate.kind {
@@ -271,6 +305,14 @@ public struct CleanupEngine: Sendable {
                   fresh.isIdle else { throw CleanupError.changed }
             let target = try fresh.openLocked(exclusive: true)
             defer { try? target.close() }
+            if direct {
+                guard keeper == nil,
+                      try Self.hasRegenerableHeader(candidate.kind, handle: target) else {
+                    throw CleanupError.changed
+                }
+                try unlinkCache(fresh)
+                return "再生成できるキャッシュを削除しました"
+            }
             if candidate.kind == .projectBuildCache {
                 guard try DevelopmentCleanup.hasArtifactHeader(target, url: file.url) else { throw CleanupError.changed }
             }
@@ -297,11 +339,52 @@ public struct CleanupEngine: Sendable {
         try trash(file.url)
     }
 
-    private static func cutoff(_ days: Int, rust: Bool = false) throws -> Int {
-        if rust {
+    private static func cutoff(_ days: Int, kind: CleanupKind, now: Int) throws -> Int {
+        if kind == .rustBuildCache {
             guard (0...365).contains(days) else { throw CleanupError("Rustの保管日数は0〜365日の範囲で指定してください。") }
-        } else if !(1...3650).contains(days) { throw CleanupError("保管日数は1〜3650日の範囲で指定してください。") }
-        return Int(Date().timeIntervalSince1970) - days * 86_400
+        } else {
+            let minimum = kind == .databaseBackup || kind == .projectBuildCache ? 1 : 0
+            guard (minimum...3650).contains(days) else {
+                throw CleanupError("保管日数は\(minimum)〜3650日の範囲で指定してください。")
+            }
+        }
+        if days == 0 {
+            switch kind {
+            case .dockerBuildCache, .dockerImage:
+                return now - 24 * 3_600
+            case .gitWorktree, .mergedWorktree:
+                return now - 3 * 3_600
+            default:
+                break
+            }
+        }
+        return now - days * 86_400
+    }
+
+    private func unlinkCache(_ file: FileRecord) throws {
+        try Task.checkCancellation()
+        let parent = file.url.deletingLastPathComponent()
+        let fd = Darwin.open(parent.physicalPath, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { throw CleanupError.changed }
+        defer { close(fd) }
+        var info = stat()
+        let name = file.url.lastPathComponent
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_uid == getuid(), info.st_nlink == 1,
+              Stamp(info) == file.stamp, unlinkat(fd, name, 0) == 0 else { throw CleanupError.changed }
+    }
+
+    private static func hasRegenerableHeader(_ kind: CleanupKind, handle: FileHandle) throws -> Bool {
+        switch kind {
+        case .packageCache:
+            // gzip magic, deflate method, and no reserved flags.
+            guard let bytes = try handle.read(upToCount: 10), bytes.count == 10 else { return false }
+            return bytes.starts(with: [0x1f, 0x8b, 0x08]) && bytes[3] & 0xe0 == 0
+        case .compilerCache:
+            return try handle.read(upToCount: 4) == Data("CPCH".utf8)
+        default:
+            return false
+        }
     }
 
     private static func matches(_ string: String, _ pattern: String) -> Bool {
@@ -333,10 +416,21 @@ public struct CleanupEngine: Sendable {
         return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
     }
 
-    private static func candidate(_ kind: CleanupKind, file: FileRecord, keeper: FileRecord? = nil) -> CleanupCandidate {
+    private static func cacheCandidate(_ kind: CleanupKind, file: FileRecord, direct: Bool) throws -> CleanupCandidate? {
+        if direct {
+            guard let handle = try? file.openLocked(exclusive: false) else { return nil }
+            defer { try? handle.close() }
+            guard try hasRegenerableHeader(kind, handle: handle) else { return nil }
+        }
+        return candidate(kind, file: file, direct: direct)
+    }
+
+    private static func candidate(_ kind: CleanupKind, file: FileRecord, keeper: FileRecord? = nil,
+                                  direct: Bool = false) -> CleanupCandidate {
         let name = kind == .packageCache ? String(file.url.lastPathComponent.dropFirst(66)) : file.url.lastPathComponent
-        return CleanupCandidate(kind: kind, title: name, bytes: file.stamp.size,
-                                source: .file(file, keeper: keeper), key: file.url.path + "|" + file.stamp.key)
+        let key = file.url.path + "|" + file.stamp.key + (direct ? "|direct" : "")
+        return CleanupCandidate(kind: kind, title: name, bytes: direct ? file.allocatedBytes : file.stamp.size,
+                                source: .file(file, keeper: keeper, direct: direct), key: key)
     }
 
     private static func duplicates(in folder: URL, cutoff: Int) throws -> [CleanupCandidate] {

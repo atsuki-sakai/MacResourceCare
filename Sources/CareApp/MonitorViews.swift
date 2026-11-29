@@ -131,11 +131,13 @@ struct MonitorView: View {
             if model.busy {
                 Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
+            if model.isCPUPinned {
+                Button("CPUを使うアプリを確認…") { openPanel(.settings) }
+                    .buttonStyle(.link)
+            }
             HStack {
-                Button("掃除候補を確認") {
-                    openPanel(.candidates)
-                    if !model.busy { model.runScan() }
-                }.buttonStyle(.borderedProminent).tint(.teal)
+                Button("掃除画面を開く") { openPanel(.candidates) }
+                    .buttonStyle(.borderedProminent).tint(.teal)
                 Spacer()
                 Button("終了", action: quit).buttonStyle(.borderless).foregroundStyle(.secondary)
             }

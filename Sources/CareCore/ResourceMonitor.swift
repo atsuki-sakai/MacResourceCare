@@ -54,14 +54,18 @@ public final class ResourceMonitor {
         previousTicks = ticks
         lastSampleDate = now
 
-        // NSURL may cache resource values, so request a fresh URL for each sample.
-        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-        let disk = try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
         return ResourceSample(
             cpuPercent: cpu,
             availableMemoryBytes: readFreeMemory(),
-            freeDiskBytes: disk.flatMap { UInt64(exactly: $0) }
+            freeDiskBytes: Self.freeDiskBytes()
         )
+    }
+
+    public static func freeDiskBytes() -> UInt64? {
+        // NSURL may cache resource values, so request a fresh URL for each sample.
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let disk = try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        return disk.flatMap { UInt64(exactly: $0) }
     }
 
     private func readTicks() -> CPUTicks? {

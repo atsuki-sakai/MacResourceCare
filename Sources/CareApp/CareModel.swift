@@ -33,6 +33,8 @@ extension CleanupKind {
     var usesRepository: Bool {
         self == .gitWorktree || self == .mergedWorktree || self == .projectBuildCache || self == .rustBuildCache
     }
+
+    var supportsImmediateCleanup: Bool { self != .databaseBackup && self != .projectBuildCache }
 }
 
 extension AIProvider {
@@ -131,6 +133,18 @@ enum PanelTab: String, CaseIterable {
     case settings = "設定"
 }
 
+private enum ScanMode {
+    case preview, automatic, diskGoal
+
+    func age(for kind: CleanupKind, config: Preferences) -> Int {
+        self == .diskGoal ? 0 : config.age(for: kind)
+    }
+}
+
+private struct DiskCapacityUnavailable: LocalizedError {
+    let errorDescription: String? = "空き容量を再計測できませんでした。"
+}
+
 @MainActor
 final class CareModel: ObservableObject {
     @Published var prefs: Preferences {
@@ -144,6 +158,7 @@ final class CareModel: ObservableObject {
     }
     @Published private(set) var sample: ResourceSample
     @Published private(set) var samples: [ResourceSample] = []
+    @Published private(set) var isCPUPinned = false
     @Published private(set) var candidates: [CleanupCandidate] = []
     @Published private(set) var scanWarnings: [String] = []
     @Published private(set) var scannedRepositoryCount: Int?
@@ -158,9 +173,12 @@ final class CareModel: ObservableObject {
     private let makeEngine: (URL?) -> any CleanupServicing
     private let reviewer: any CandidateReviewing
     private let discoverRepositories: @Sendable () async throws -> (repositories: [URL], warnings: [String])
+    private let readDiskSpace: () -> UInt64?
     private let defaults: UserDefaults
     private var task: Task<Void, Never>?
     private var timer: Timer?
+    private var lastCPUObservation: Date?
+    private var highCPUSince: Date?
     private var sourceProjects: [String: URL] = [:]
 
     init(defaults: UserDefaults = .standard,
@@ -169,11 +187,12 @@ final class CareModel: ObservableObject {
          discoverRepositories: @escaping @Sendable () async throws -> (repositories: [URL], warnings: [String]) = {
              let result = try await RepositoryDiscovery.shared.scan()
              return (result.repositories, result.warnings)
-         }) {
+         }, readDiskSpace: @escaping () -> UInt64? = ResourceMonitor.freeDiskBytes) {
         self.defaults = defaults
         self.makeEngine = makeEngine
         self.reviewer = reviewer
         self.discoverRepositories = discoverRepositories
+        self.readDiskSpace = readDiskSpace
         policy = ThresholdPolicy(lastTrigger: defaults.object(forKey: "lastAutomatic") as? Date)
         prefs = defaults.data(forKey: "preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
         history = defaults.data(forKey: "history.v1").flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) } ?? []
@@ -194,6 +213,7 @@ final class CareModel: ObservableObject {
         sample = reading ?? monitor.sample()
         samples.append(sample)
         if samples.count > 36 { samples.removeFirst() }
+        trackCPULoad(at: now)
         guard prefs.automatic, !busy, !prefs.kinds.isEmpty else { return }
         if policy.shouldTrigger(sample: sample, cpuThreshold: prefs.cpu, memoryFloorGiB: prefs.memory,
                                 diskFloorGiB: prefs.disk, now: now, cpuEnabled: prefs.cpuEnabled,
@@ -201,6 +221,20 @@ final class CareModel: ObservableObject {
             defaults.set(now, forKey: "lastAutomatic")
             runScan(automatic: true)
         }
+    }
+
+    private func trackCPULoad(at now: Date) {
+        if let previous = lastCPUObservation, !(0...12).contains(now.timeIntervalSince(previous)) {
+            highCPUSince = nil
+        }
+        lastCPUObservation = now
+        if let cpu = sample.cpuPercent, (90...100).contains(cpu) {
+            if highCPUSince == nil { highCPUSince = now }
+        } else {
+            highCPUSince = nil
+        }
+        let pinned = highCPUSince.map { now.timeIntervalSince($0) >= 30 } ?? false
+        if isCPUPinned != pinned { isCPUPinned = pinned }
     }
 
     private func clearCandidates() {
@@ -228,21 +262,50 @@ final class CareModel: ObservableObject {
             if item.title.hasPrefix("掃除済み · ") { return item.detail }
             if item.title.hasPrefix("処理失敗 · ") { return "掃除に失敗しました。\(item.detail)" }
             if item.title.hasPrefix("AIが見送り · ") { return "AIの審査で見送りました。" }
+            if item.title == "今すぐ掃除の結果" { return item.detail }
             if item.title == "処理を中断" { return item.detail }
         }
         return nil
     }
 
     func runScan(automatic: Bool = false) {
-        guard !busy, !prefs.kinds.isEmpty else { return }
+        startScan(mode: automatic ? .automatic : .preview)
+    }
+
+    var canRunGoalCleanup: Bool {
+        guard !busy, prefs.diskEnabled, let free = sample.freeDiskBytes,
+              prefs.diskGoalGB.isFinite, prefs.diskGoalGB >= 1 else { return false }
+        return Double(free) / 1_000_000_000 < prefs.diskGoalGB && prefs.kinds.contains(where: \.supportsImmediateCleanup)
+    }
+
+    func runGoalCleanup() {
+        guard canRunGoalCleanup else { return }
+        startScan(mode: .diskGoal)
+    }
+
+    private func startScan(mode: ScanMode) {
+        var config = prefs
+        if mode == .diskGoal { config.kinds = config.kinds.filter(\.supportsImmediateCleanup) }
+        guard !busy, !config.kinds.isEmpty else { return }
         clearCandidates()
         busy = true
-        let config = prefs
-        status = automatic ? "閾値に達したため候補を検索中…" : "掃除候補を検索中…"
-        if automatic { log("自動掃除を開始", detail: "\(measurementLine) ／ \(config.ageDescription)") }
+        status = mode == .automatic ? "閾値に達したため候補を検索中…" : "掃除候補を検索中…"
+        if mode == .automatic { log("自動掃除を開始", detail: "\(measurementLine) ／ \(config.ageDescription)") }
+        if mode == .diskGoal { log("今すぐ掃除を開始", detail: measurementLine) }
         task = Task(priority: .utility) {
-            defer { busy = false; task = nil }
+            defer {
+                if mode == .diskGoal {
+                    candidates.removeAll()
+                    selected.removeAll()
+                }
+                busy = false
+                task = nil
+            }
             do {
+                if mode == .diskGoal, try diskGoalReached(config.diskGoalGB) {
+                    finishGoal("空き容量の目標を達成しています。")
+                    return
+                }
                 var resolved = config
                 if config.kinds.contains(where: { $0.usesRepository }) {
                     status = "このMacのGitリポジトリを検索中…"
@@ -268,7 +331,7 @@ final class CareModel: ObservableObject {
                         if folder != nil { status = "\(kind.label)・リポジトリ \(index + 1) / \(locations.count)件を確認中…" }
                         guard let engine = engines[folder] else { throw ReviewBatchError.invalidSelection }
                         do {
-                            let group = try await engine.scan(kinds: [kind], minimumAgeDays: config.age(for: kind), backupFolder: config.backupFolder)
+                            let group = try await engine.scan(kinds: [kind], minimumAgeDays: mode.age(for: kind, config: config), backupFolder: config.backupFolder)
                             try Task.checkCancellation()
                             if let folder { for item in group { sourceProjects[item.id] = folder } }
                             groups.append(group)
@@ -286,14 +349,20 @@ final class CareModel: ObservableObject {
                     let redundant = CleanupCandidate.redundantBuildCacheIDs(in: groups.flatMap { $0 })
                     groups = groups.map { $0.filter { !redundant.contains($0.id) } }
                 }
-                let found = groups.flatMap { $0 }
+                var knownIDs = Set<String>()
+                let found = groups.flatMap { $0 }.filter { knownIDs.insert($0.id).inserted }
+                if mode == .diskGoal {
+                    try await cleanTowardsGoal(found, config: config, engines: engines,
+                                               fullSearchFailed: groups.isEmpty && !scanWarnings.isEmpty)
+                    return
+                }
                 candidates = found
                 scanned = true
                 // Give each enabled category a turn within the per-review limit.
                 var batch: [CleanupCandidate] = []
                 for index in 0..<ReviewedCleanup.limit {
                     for group in groups where index < group.count && batch.count < ReviewedCleanup.limit {
-                        batch.append(group[index])
+                        if !batch.contains(where: { $0.id == group[index].id }) { batch.append(group[index]) }
                     }
                 }
                 selected = Set(batch.map(\.id))
@@ -308,8 +377,8 @@ final class CareModel: ObservableObject {
                         ? "選択したすべての対象で検索に失敗したため、候補の有無は不明です。"
                         : "検索条件は\(config.ageDescription)。検索できた範囲で、安全に掃除できる候補は0件でした。"
                     log(status, detail: [detail, diskGoalLine].compactMap { $0 }.joined(separator: " "))
-                } else if automatic {
-                    try await apply(batch, config: config, engines: engines)
+                } else if mode == .automatic {
+                    _ = try await apply(batch, config: config, engines: engines)
                 }
             } catch { finishWith(error) }
         }
@@ -324,23 +393,69 @@ final class CareModel: ObservableObject {
         busy = true
         task = Task(priority: .utility) {
             defer { busy = false; task = nil }
-            do { try await apply(chosen, config: config, engines: engines(for: config)) }
+            do { _ = try await apply(chosen, config: config, engines: engines(for: config)) }
             catch { finishWith(error) }
         }
     }
 
-    private func apply(_ chosen: [CleanupCandidate], config: Preferences, engines: [URL?: any CleanupServicing]) async throws {
+    private func cleanTowardsGoal(_ found: [CleanupCandidate], config: Preferences,
+                                  engines: [URL?: any CleanupServicing], fullSearchFailed: Bool) async throws {
+        if fullSearchFailed {
+            finishGoal("掃除候補を確認できませんでした。検索時の注意を開いてください。")
+            return
+        }
+        let ordered = found.filter(\.contributesToHomeDisk).sorted { ($0.bytes ?? 0) > ($1.bytes ?? 0) }
+        let batchCount = (ordered.count + ReviewedCleanup.limit - 1) / ReviewedCleanup.limit
+        var totals = (cleaned: 0, skipped: 0, failed: 0)
+        for (index, start) in stride(from: 0, to: ordered.count, by: ReviewedCleanup.limit).enumerated() {
+            try Task.checkCancellation()
+            if try diskGoalReached(config.diskGoalGB) { break }
+            let batch = Array(ordered[start..<min(start + ReviewedCleanup.limit, ordered.count)])
+            let result = try await apply(batch, config: config, engines: engines,
+                                         goalBatch: "\(index + 1) / \(batchCount)")
+            totals.cleaned += result.cleaned
+            totals.skipped += result.skipped
+            totals.failed += result.failed
+        }
+        let reached = try diskGoalReached(config.diskGoalGB)
+        let result: String
+        if reached { result = "空き容量の目標を達成しました。" }
+        else if ordered.isEmpty { result = "安全に掃除できる候補は0件でした。" }
+        else { result = "今回の候補の処理を終えました。目標には達していません。" }
+        finishGoal("\(result) 掃除\(totals.cleaned)候補・見送り\(totals.skipped)候補・失敗\(totals.failed)候補。")
+    }
+
+    private func diskGoalReached(_ goal: Double) throws -> Bool {
+        let bytes = readDiskSpace()
+        sample = ResourceSample(cpuPercent: sample.cpuPercent, availableMemoryBytes: sample.availableMemoryBytes,
+                                freeDiskBytes: bytes)
+        guard let bytes else { throw DiskCapacityUnavailable() }
+        return Double(bytes) / 1_000_000_000 >= goal
+    }
+
+    private func finishGoal(_ message: String) {
+        status = message
+        log("今すぐ掃除の結果", detail: [message, diskGoalLine].compactMap { $0 }.joined(separator: " "))
+    }
+
+    private func apply(_ chosen: [CleanupCandidate], config: Preferences, engines: [URL?: any CleanupServicing],
+                       goalBatch: String? = nil) async throws -> (cleaned: Int, skipped: Int, failed: Int) {
+        let mode: ScanMode = goalBatch == nil ? .preview : .diskGoal
         status = "\(config.provider.label)で\(chosen.count)件を審査中…"
+        if let goalBatch { status += "（\(goalBatch)）" }
         var cleaned = 0
         var skipped = 0
         var failed = 0
         try await ReviewedCleanup.run(candidates: chosen, approve: { [reviewer] batch in
             try await reviewer.approve(batch, provider: config.provider)
+        }, shouldContinue: { [self] in
+            if goalBatch == nil { return true }
+            return try !diskGoalReached(config.diskGoalGB)
         }, clean: { [self] candidate in
             try Task.checkCancellation()
             status = "掃除中… \(candidate.title)"
             guard let engine = engines[sourceProjects[candidate.id]] else { throw ReviewBatchError.invalidSelection }
-            return try await engine.clean(candidate, minimumAgeDays: config.age(for: candidate.kind), backupFolder: config.backupFolder)
+            return try await engine.clean(candidate, minimumAgeDays: mode.age(for: candidate.kind, config: config), backupFolder: config.backupFolder)
         }, record: { [self] candidate, outcome in
             switch outcome {
             case .cleaned(let message):
@@ -356,8 +471,11 @@ final class CareModel: ObservableObject {
             candidates.removeAll { $0.id == candidate.id }
             selected.remove(candidate.id)
         })
-        status = "掃除 \(cleaned)候補・見送り \(skipped)候補・失敗 \(failed)候補"
-        log("審査完了", detail: "\(config.provider.label) ／ \(status)")
+        if goalBatch == nil {
+            status = "掃除 \(cleaned)候補・見送り \(skipped)候補・失敗 \(failed)候補"
+            log("審査完了", detail: "\(config.provider.label) ／ \(status)")
+        }
+        return (cleaned, skipped, failed)
     }
 
     private func finishWith(_ error: Error) {

@@ -14,9 +14,11 @@ struct DevelopmentWorktree: Sendable {
 struct DevelopmentCleanup {
     let root: URL
     private let otherMergedBranches: Bool
+    private let requireMergedDetached: Bool
 
-    init(_ folder: URL?, otherMergedBranches: Bool = false) throws {
+    init(_ folder: URL?, otherMergedBranches: Bool = false, requireMergedDetached: Bool = false) throws {
         self.otherMergedBranches = otherMergedBranches
+        self.requireMergedDetached = requireMergedDetached
         guard let folder, CleanupEngine.safeDirectory(folder) else {
             throw CleanupError("ローカルの主Gitリポジトリのフォルダを選択してください。")
         }
@@ -142,11 +144,15 @@ struct DevelopmentCleanup {
 
     private func isEligibleCheckout(_ entry: Entry, primary: Entry) throws -> Bool {
         guard Self.oid(entry.head), let checkout = entry.checkout else { return false }
-        if checkout == .detached { return !otherMergedBranches }
-        guard let branch = checkout.branchName,
-              (branch.hasPrefix("codex/") || branch.hasPrefix("claude/")) != otherMergedBranches,
-              let primaryBranch = primary.checkout?.branchName, branch != primaryBranch,
-              Self.oid(primary.head) else { return false }
+        if checkout == .detached {
+            guard !otherMergedBranches else { return false }
+            if !requireMergedDetached { return true }
+        }
+        guard let primaryBranch = primary.checkout?.branchName, Self.oid(primary.head) else { return false }
+        if let branch = checkout.branchName {
+            guard branch != primaryBranch,
+                  (branch.hasPrefix("codex/") || branch.hasPrefix("claude/")) != otherMergedBranches else { return false }
+        }
         // The branch in the linked checkout would retain its own tip even if it had never been integrated.
         // Require ancestry of the primary checkout's actual branch HEAD independently of branch retention.
         return try git(root, ["merge-base", "--is-ancestor", entry.head, primary.head]).code == 0

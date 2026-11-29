@@ -4,6 +4,7 @@ import CareCore
 struct PanelView: View {
     @ObservedObject var model: CareModel
     @State private var confirm = false
+    @State private var cleanupToGoal = false
     @State private var showWarnings = false
 
     var body: some View {
@@ -37,23 +38,13 @@ struct PanelView: View {
             }
         }
         .frame(minWidth: 560, minHeight: 445)
-        .alert("選択した\(model.selected.count)件を審査して掃除しますか？", isPresented: $confirm) {
-            Button("キャンセル", role: .cancel) {}
-            Button("審査して掃除") { model.reviewSelected() }
-        } message: {
-            Text("\(model.prefs.provider.label)が承認し、実行直前の検査を通過した項目を処理します。Rust生成物・Dockerの対象・Gitワークツリーは直接削除します。他のキャッシュファイルとダンプはゴミ箱に移動します。")
-        }
     }
 
     private var candidateView: some View {
         VStack(alignment: .leading, spacing: 12) {
             DiskCapacitySummary(freeBytes: model.sample.freeDiskBytes,
                                 goalGB: model.prefs.diskEnabled ? model.prefs.diskGoalGB : nil)
-            HStack {
-                Text(model.scanned ? "掃除候補 \(model.candidates.count)件" : "掃除候補").font(.headline)
-                Spacer()
-                Button("候補を検索") { model.runScan() }.disabled(model.busy || model.prefs.kinds.isEmpty)
-            }
+            cleanupActions
             if let result = model.cleanupResult {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("直近の掃除").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -116,11 +107,76 @@ struct PanelView: View {
                     Text("\(model.selected.count)件を選択 · 一度に最大\(ReviewedCleanup.limit)件")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("AIで審査して掃除…") { confirm = true }
-                        .buttonStyle(.borderedProminent).tint(.teal).disabled(model.selected.isEmpty || model.busy)
+                    Button("AIで審査して掃除…") {
+                        cleanupToGoal = false
+                        confirm = true
+                    }
+                    .buttonStyle(.borderedProminent).tint(.teal).disabled(model.selected.isEmpty || model.busy)
                 }
             }
-        }.padding(.horizontal, 22).padding(.bottom, 16)
+        }
+        .padding(.horizontal, 22).padding(.bottom, 16)
+        .alert(cleanupToGoal ? "目標に向けて今すぐ掃除しますか？" : "選択した\(model.selected.count)件を審査して掃除しますか？",
+               isPresented: $confirm) {
+            Button("キャンセル", role: .cancel) {}
+            if cleanupToGoal {
+                Button("AIで審査して掃除を開始", role: .destructive) { model.runGoalCleanup() }
+            } else {
+                Button("審査して掃除") { model.reviewSelected() }
+            }
+        } message: {
+            if cleanupToGoal {
+                Text("設定で選んだ対象を検索し、\(model.prefs.provider.label)の承認と安全検査を通ったものを直接削除します。再生成できるキャッシュは新しいものも調べます。Dockerは24時間以上経過した項目、Gitは最後の更新から3時間以上の安全なワークツリーが対象です。DBダンプは対象外です。空き容量が目標に達するか、候補を処理し終えると止まります。")
+            } else {
+                Text("\(model.prefs.provider.label)が承認し、実行直前の検査を通過した項目を処理します。Rust生成物・Dockerの対象・Gitワークツリーは直接削除します。他のキャッシュファイルとダンプはゴミ箱に移動します。")
+            }
+        }
+    }
+
+    private var cleanupActions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    candidateHeading
+                    Spacer(minLength: 0)
+                    cleanupButtons
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    candidateHeading
+                    cleanupButtons
+                }
+            }
+            if !model.prefs.diskEnabled {
+                Button("空き容量の目標を設定") { model.tab = .settings }
+                    .buttonStyle(.link)
+            } else if let freeBytes = model.sample.freeDiskBytes,
+                      Double(freeBytes) / 1_000_000_000 >= model.prefs.diskGoalGB {
+                Label("空き容量の目標を達成しています", systemImage: "checkmark.circle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var candidateHeading: some View {
+        Text(model.scanned ? "掃除候補 \(model.candidates.count)件" : "掃除候補")
+            .font(.headline)
+            .fixedSize()
+    }
+
+    private var cleanupButtons: some View {
+        HStack(spacing: 8) {
+            Button("候補を検索") { model.runScan() }
+                .disabled(model.busy || model.prefs.kinds.isEmpty)
+            if model.prefs.diskEnabled {
+                Button("目標まで今すぐ掃除…") {
+                    cleanupToGoal = true
+                    confirm = true
+                }
+                .buttonStyle(.borderedProminent).tint(.teal)
+                .disabled(!model.canRunGoalCleanup)
+            }
+        }
+        .fixedSize()
     }
 
     private var historyView: some View {
@@ -200,7 +256,13 @@ struct SettingsView: View {
             } header: { Text("追加の開始条件") }
 
             Section {
+                BackgroundCPUView(model: model)
+            } header: { Text("負荷の高いバックグラウンドアプリ") }
+
+            Section {
                 Stepper("\(model.prefs.days)日以上経過した項目", value: $model.prefs.days, in: 7...365)
+                Text("通常の検索と自動掃除の保管期間です。「目標まで今すぐ掃除…」では種類ごとに短い保管期間で調べます。")
+                    .font(.caption).foregroundStyle(.secondary)
                 ForEach(CleanupKind.allCases, id: \.self) { kind in
                     Toggle(isOn: Binding(get: { model.prefs.kinds.contains(kind) }, set: { flag in
                         if flag { model.prefs.kinds.insert(kind) } else { model.prefs.kinds.remove(kind) }

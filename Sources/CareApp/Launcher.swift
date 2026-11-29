@@ -25,7 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let entry = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item = entry
         if let button = entry.button {
-            button.image = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: nil)
             button.imagePosition = .imageLeading
             button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             button.target = self
@@ -36,10 +35,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = NSHostingController(rootView: MonitorView(model: model, openPanel: { [weak self] tab in
             self?.openPanel(tab)
         }, quit: { NSApp.terminate(nil) }))
-        subscription = model.$sample.sink { [weak self] sample in
+        subscription = model.$sample.combineLatest(model.$isCPUPinned).sink { [weak self] sample, pinned in
             guard let button = self?.item?.button else { return }
             button.title = " CPU \(CareModel.cpuText(sample.cpuPercent))  メモリ \(CareModel.capacity(sample.availableMemoryBytes))"
-            button.toolTip = "Mac Resource Care · CPU使用率と空きメモリ"
+            button.image = NSImage(systemSymbolName: pinned ? "exclamationmark.circle" : "waveform.path.ecg",
+                                   accessibilityDescription: nil)
+            button.toolTip = pinned ? "Mac Resource Care · CPUの高負荷が続いています" : "Mac Resource Care · CPU使用率と空きメモリ"
         }
         model.startMonitoring()
         if !UserDefaults.standard.bool(forKey: "openedBefore") {

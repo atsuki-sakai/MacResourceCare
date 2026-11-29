@@ -84,6 +84,80 @@ final class CareModelTests: XCTestCase {
         model.$busy.dropFirst().filter { !$0 }.prefix(1).sink { _ in waiting.fulfill() }
     }
 
+    func testGoalCleanupIgnoresOrdinaryAgeForCacheAndStopsAtMeasuredTarget() async {
+        let large = CleanupCandidate(id: "large", kind: .packageCache, title: "large", bytes: 30_000_000_000)
+        let engine = FakeEngine([item("small"), large, item("backup", .databaseBackup)])
+        let reviewer = FakeReviewer(approved: ["large", "small"])
+        var readings: [UInt64] = [50_000_000_000, 50_000_000_000, 50_000_000_000, 200_000_000_000]
+        let model = CareModel(defaults: makeDefaults(), makeEngine: { _ in engine }, reviewer: reviewer,
+                              readDiskSpace: { readings.isEmpty ? 200_000_000_000 : readings.removeFirst() })
+        model.prefs.diskGoalGB = 200
+        model.prefs.diskEnabled = true
+        model.prefs.days = 7
+        model.prefs.kinds = [.packageCache, .databaseBackup]
+        tick(model, seconds: 0)
+        let done = expectation(description: "今すぐ掃除")
+        let subscription = onIdle(model, done)
+
+        model.runGoalCleanup()
+        await fulfillment(of: [done], timeout: 10)
+        subscription.cancel()
+
+        let scanned = await engine.scanned, scanAges = await engine.scanAges
+        let cleaned = await engine.cleaned, cleanAges = await engine.cleanAges
+        let batches = await reviewer.reviewed
+        XCTAssertEqual(scanned, [[.packageCache]])
+        XCTAssertEqual(scanAges, [0])
+        XCTAssertEqual(cleanAges, [0])
+        XCTAssertEqual(cleaned, ["large"])
+        XCTAssertEqual(batches, [["large", "small"]])
+        XCTAssertEqual(model.prefs.days, 7)
+        XCTAssertTrue(model.cleanupResult?.contains("目標を達成") == true)
+        XCTAssertFalse(model.canRunGoalCleanup)
+    }
+
+    func testGoalCleanupProcessesMultipleReviewBatchesWhenCapacityRemainsLow() async {
+        let items = (0...12).map { item("cache-\($0)") }
+        let engine = FakeEngine(items)
+        let reviewer = FakeReviewer(approved: [])
+        let model = CareModel(defaults: makeDefaults(), makeEngine: { _ in engine }, reviewer: reviewer,
+                              readDiskSpace: { 50_000_000_000 })
+        model.prefs.diskGoalGB = 200
+        model.prefs.diskEnabled = true
+        model.prefs.kinds = [.packageCache]
+        tick(model, seconds: 0)
+        let done = expectation(description: "審査バッチを処理")
+        let subscription = onIdle(model, done)
+
+        model.runGoalCleanup()
+        await fulfillment(of: [done], timeout: 10)
+        subscription.cancel()
+
+        let batches = await reviewer.reviewed
+        let cleaned = await engine.cleaned
+        XCTAssertEqual(batches.map(\.count), [12, 1])
+        XCTAssertTrue(cleaned.isEmpty)
+        XCTAssertTrue(model.cleanupResult?.contains("あと150.0 GB") == true)
+    }
+
+    func testPinnedCPURequiresThirtySecondsAndClearsOnMissingObservation() {
+        let model = CareModel(defaults: makeDefaults())
+        for t in stride(from: 0, to: 30, by: 5) {
+            tick(model, seconds: t)
+            XCTAssertFalse(model.isCPUPinned)
+        }
+        tick(model, seconds: 30)
+        XCTAssertTrue(model.isCPUPinned)
+        tick(model, seconds: 50)
+        XCTAssertFalse(model.isCPUPinned)
+        tick(model, seconds: 55, sample: ResourceSample(cpuPercent: nil, availableMemoryBytes: nil, freeDiskBytes: nil))
+        XCTAssertFalse(model.isCPUPinned)
+        for t in stride(from: 60, through: 90, by: 5) { tick(model, seconds: t) }
+        XCTAssertTrue(model.isCPUPinned)
+        tick(model, seconds: 95, sample: ResourceSample(cpuPercent: 60, availableMemoryBytes: nil, freeDiskBytes: nil))
+        XCTAssertFalse(model.isCPUPinned)
+    }
+
     func testAutomaticTriggersAtThirtySecondsAndContinuesAfterOneCategoryFails() async {
         let defaults = makeDefaults()
         let engine = FakeEngine([item("old", .compilerCache), item("keep", .compilerCache)], unavailable: .packageCache)

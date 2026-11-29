@@ -221,7 +221,7 @@ final class RustBuildCleanupTests: XCTestCase {
         XCTAssertEqual(utimes(library.path, [old, old]), 0)
         let candidates = try await scan(30)
         XCTAssertEqual(candidates.count, 1)
-        for (kind, age) in [(CleanupKind.rustBuildCache, -1), (.rustBuildCache, 366), (.projectBuildCache, 0)] {
+        for (kind, age) in [(CleanupKind.rustBuildCache, -1), (.rustBuildCache, 366), (.projectBuildCache, 0), (.databaseBackup, 0)] {
             do {
                 _ = try await engine.scan(kinds: [kind], minimumAgeDays: age, backupFolder: nil)
                 XCTFail("無効な保管期間")
