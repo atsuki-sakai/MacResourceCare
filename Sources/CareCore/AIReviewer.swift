@@ -105,7 +105,7 @@ public struct AIReviewer: Sendable {
 
 struct ReviewRequest {
     static let instruction = """
-    You review storage-cleanup candidates pre-screened by a deterministic macOS application. Only approve entries whose supplied category is recoverable. packageCache represents a redownloadable package archive; compilerCache represents regenerable compiler data; dockerBuildCache is unused Docker build cache; databaseBackup is an exact duplicate of a static backup with a retained copy. Defer when uncertain. Return only a JSON object with one property, approved, an array of the approved candidate tokens. An empty array is valid. Never request tools or propose commands.
+    You review storage-cleanup candidates pre-screened by a deterministic macOS application. Only approve entries whose supplied category is recoverable. packageCache represents a redownloadable package archive; compilerCache represents regenerable compiler data; dockerBuildCache is unused Docker build cache; dockerImage is an unreferenced official Docker Hub image with a verified downloadable digest; databaseBackup is an exact duplicate of a static backup with a retained copy; gitWorktree is a pre-screened, clean, inactive linked working tree with a recoverable commit; projectBuildCache is a pre-screened regenerable build artifact in a selected repository. Defer when uncertain. Return only a JSON object with one property, approved, an array of the approved candidate tokens. An empty array is valid. Never request tools or propose commands.
     """
     static let schema = #"{"type":"object","properties":{"approved":{"type":"array","items":{"type":"string"}}},"required":["approved"],"additionalProperties":false}"#
     static let invalidReply = ReviewError("AIの回答を検証できなかったため、掃除を中止しました。")
@@ -117,7 +117,7 @@ struct ReviewRequest {
         var tokens: [String: String] = [:]
         var payload: [[String: String]] = []
         for (index, item) in items.enumerated() {
-            guard ["packageCache", "compilerCache", "dockerBuildCache", "databaseBackup"].contains(item.category) else { throw Self.invalidReply }
+            guard CleanupKind(rawValue: item.category) != nil else { throw Self.invalidReply }
             let token = "c\(index + 1)"
             tokens[token] = item.id
             let size = item.bytes.map { $0 / (1024 * 1024) }

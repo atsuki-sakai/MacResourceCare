@@ -8,7 +8,10 @@ extension CleanupKind {
         case .packageCache: return "Homebrewのダウンロードキャッシュ"
         case .compilerCache: return "Xcodeのコンパイルキャッシュ"
         case .dockerBuildCache: return "Dockerの未使用ビルドキャッシュ"
+        case .dockerImage: return "Docker公式イメージ（未使用）"
         case .databaseBackup: return "ローカルDBの重複ダンプ"
+        case .gitWorktree: return "不要なGitワークツリー"
+        case .projectBuildCache: return "プロジェクトのビルドキャッシュ"
         }
     }
 
@@ -17,7 +20,10 @@ extension CleanupKind {
         case .packageCache: return "shippingbox"
         case .compilerCache: return "hammer"
         case .dockerBuildCache: return "square.stack.3d.up"
+        case .dockerImage: return "shippingbox.fill"
         case .databaseBackup: return "externaldrive"
+        case .gitWorktree: return "arrow.triangle.branch"
+        case .projectBuildCache: return "wrench.and.screwdriver"
         }
     }
 }
@@ -37,6 +43,7 @@ struct Preferences: Codable, Equatable {
     var days = 30
     var kinds: Set<CleanupKind> = [.packageCache, .compilerCache]
     var backupFolder: URL?
+    var projectFolder: URL?
     var provider = AIProvider.codex
 }
 
@@ -53,6 +60,7 @@ extension Preferences {
         days = try stored.decode(Int.self, forKey: .days)
         kinds = try stored.decode(Set<CleanupKind>.self, forKey: .kinds)
         backupFolder = try stored.decodeIfPresent(URL.self, forKey: .backupFolder)
+        projectFolder = try stored.decodeIfPresent(URL.self, forKey: .projectFolder)
         provider = try stored.decode(AIProvider.self, forKey: .provider)
     }
 }
@@ -77,7 +85,7 @@ struct HistoryItem: Codable, Identifiable {
     let detail: String
 }
 
-enum PanelTab: String, CaseIterable { case candidates = "掃除候補", history = "履歴", settings = "設定" }
+enum PanelTab: String, CaseIterable { case candidates = "掃除候補", jobs = "ジョブ", history = "履歴", settings = "設定" }
 
 @MainActor
 final class CareModel: ObservableObject {
@@ -102,16 +110,17 @@ final class CareModel: ObservableObject {
     @Published var tab: PanelTab = .candidates
     private let monitor = ResourceMonitor()
     private var policy = ThresholdPolicy()
-    private let engine: any CleanupServicing
+    private let makeEngine: (URL?) -> any CleanupServicing
     private let reviewer: any CandidateReviewing
     private let defaults: UserDefaults
     private var task: Task<Void, Never>?
     private var timer: Timer?
 
-    init(defaults: UserDefaults = .standard, engine: any CleanupServicing = CleanupEngine(),
+    init(defaults: UserDefaults = .standard,
+         makeEngine: @escaping (URL?) -> any CleanupServicing = { CleanupEngine(projectFolder: $0) },
          reviewer: any CandidateReviewing = AIReviewer()) {
         self.defaults = defaults
-        self.engine = engine
+        self.makeEngine = makeEngine
         self.reviewer = reviewer
         policy = ThresholdPolicy(lastTrigger: defaults.object(forKey: "lastAutomatic") as? Date)
         prefs = defaults.data(forKey: "preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
@@ -156,15 +165,16 @@ final class CareModel: ObservableObject {
         let config = prefs
         status = automatic ? "閾値に達したため候補を検索中…" : "掃除候補を検索中…"
         if automatic { log("自動掃除を開始", detail: "\(measurementLine) ／ \(config.days)日以上経過した項目") }
-        task = Task {
+        task = Task(priority: .utility) {
             defer { busy = false; task = nil }
             do {
-                var found: [CleanupCandidate] = []
+                let engine = makeEngine(config.projectFolder)
+                var groups: [[CleanupCandidate]] = []
                 for kind in CleanupKind.allCases where config.kinds.contains(kind) {
                     try Task.checkCancellation()
                     do {
                         let group = try await engine.scan(kinds: [kind], minimumAgeDays: config.days, backupFolder: config.backupFolder)
-                        found += group
+                        groups.append(group)
                     } catch {
                         try Task.checkCancellation()
                         let warning = "\(kind.label) · \(error.localizedDescription)"
@@ -173,15 +183,22 @@ final class CareModel: ObservableObject {
                     }
                 }
                 try Task.checkCancellation()
+                let found = groups.flatMap { $0 }
                 candidates = found
                 scanned = true
-                let batch = Array(found.prefix(ReviewedCleanup.limit))
+                // Give each enabled category a turn within the per-review limit.
+                var batch: [CleanupCandidate] = []
+                for index in 0..<ReviewedCleanup.limit {
+                    for group in groups where index < group.count && batch.count < ReviewedCleanup.limit {
+                        batch.append(group[index])
+                    }
+                }
                 selected = Set(batch.map(\.id))
                 status = found.isEmpty ? "掃除候補はありません" : "掃除候補 \(found.count)件"
                 if !scanWarnings.isEmpty { status += "（検索できなかった対象が\(scanWarnings.count)種類）" }
                 if automatic {
                     if batch.isEmpty { log(status, detail: "自動検索が完了しました。") }
-                    else { try await apply(batch, config: config) }
+                    else { try await apply(batch, config: config, engine: engine) }
                 }
             } catch { finishWith(error) }
         }
@@ -193,14 +210,14 @@ final class CareModel: ObservableObject {
         guard !chosen.isEmpty else { return }
         let config = prefs
         busy = true
-        task = Task {
+        task = Task(priority: .utility) {
             defer { busy = false; task = nil }
-            do { try await apply(chosen, config: config) }
+            do { try await apply(chosen, config: config, engine: makeEngine(config.projectFolder)) }
             catch { finishWith(error) }
         }
     }
 
-    private func apply(_ chosen: [CleanupCandidate], config: Preferences) async throws {
+    private func apply(_ chosen: [CleanupCandidate], config: Preferences, engine: any CleanupServicing) async throws {
         status = "\(config.provider.label)で\(chosen.count)件を審査中…"
         var cleaned = 0
         var skipped = 0

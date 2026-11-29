@@ -22,6 +22,7 @@ struct PanelView: View {
             switch model.tab {
             case .settings: SettingsView(model: model)
             case .history: historyView
+            case .jobs: JobPanelView(sample: model.sample)
             case .candidates: candidateView
             }
             Divider()
@@ -38,7 +39,7 @@ struct PanelView: View {
             Button("キャンセル", role: .cancel) {}
             Button("審査して掃除") { model.reviewSelected() }
         } message: {
-            Text("\(model.prefs.provider.label)が承認し、実行直前の検査を通過した項目を処理します。ファイルはゴミ箱に移動し、Dockerのビルドキャッシュは削除します。")
+            Text("\(model.prefs.provider.label)が承認し、実行直前の検査を通過した項目を処理します。キャッシュファイルとダンプはゴミ箱に移動します。Dockerの対象とGitワークツリーは削除します。")
         }
     }
 
@@ -162,13 +163,17 @@ struct SettingsView: View {
                         if flag { model.prefs.kinds.insert(kind) } else { model.prefs.kinds.remove(kind) }
                     })) { Label(kind.label, systemImage: kind.icon) }
                 }
+                if model.prefs.kinds.contains(.dockerImage) {
+                    Text("Docker Hubで取得できる公式イメージのダイジェストを照合し、停止中を含む全コンテナが使用しているイメージを保持します。削除したイメージの復元コマンドは履歴に記録します。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if model.prefs.kinds.contains(.databaseBackup) {
-                    HStack {
-                        Text(model.prefs.backupFolder?.path ?? "ダンプ保管フォルダが未指定です")
-                            .font(.caption).lineLimit(2).truncationMode(.middle)
-                        Spacer()
-                        Button("フォルダを選択…") { chooseFolder() }
-                    }
+                    FolderSelection(label: "ダンプ保管フォルダ", folder: $model.prefs.backupFolder)
+                }
+                if !model.prefs.kinds.isDisjoint(with: [.gitWorktree, .projectBuildCache]) {
+                    FolderSelection(label: "主リポジトリ", folder: $model.prefs.projectFolder)
+                    Text("主リポジトリのフォルダを選びます。古く、変更のない作業コピーが対象です。ブランチ付きは codex/・claude/ で始まり、主リポジトリで開いているブランチに統合済みの場合に限ります。削除後もブランチを保持します。ビルドキャッシュはSwiftPMのオブジェクトファイルとCargoの型情報キャッシュを調べます。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("ファイルはゴミ箱から戻せます。ディスク容量を回収するにはFinderで該当項目を削除してください。Dockerは元のDockerfile・ビルド元ファイル・依存先を使って再ビルドできる場合に有効にしてください。DBは指定フォルダに内容が一致するダンプを1部以上残します。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -176,13 +181,31 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
     }
+}
+
+struct FolderSelection: View {
+    let label: String
+    @Binding var folder: URL?
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                Text(folder?.path ?? "未選択")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+            }
+            Spacer()
+            Button("選択…") { chooseFolder() }.accessibilityLabel(label + "を選択")
+        }
+    }
 
     private func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
+        panel.directoryURL = folder
         panel.prompt = "選択"
-        if panel.runModal() == .OK, let folder = panel.url { model.prefs.backupFolder = folder }
+        if panel.runModal() == .OK, let url = panel.url { folder = url }
     }
 }

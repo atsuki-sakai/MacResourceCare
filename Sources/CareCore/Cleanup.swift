@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 public enum CleanupKind: String, CaseIterable, Codable, Sendable {
-    case packageCache, compilerCache, dockerBuildCache, databaseBackup
+    case packageCache, compilerCache, dockerBuildCache, databaseBackup, gitWorktree, projectBuildCache, dockerImage
 }
 
 public struct CleanupCandidate: Identifiable, Sendable {
@@ -18,7 +18,7 @@ public struct CleanupCandidate: Identifiable, Sendable {
         source = nil
     }
 
-    fileprivate init(kind: CleanupKind, title: String, bytes: Int64, source: Source, key: String) {
+    fileprivate init(kind: CleanupKind, title: String, bytes: Int64?, source: Source, key: String) {
         id = SHA256.hash(data: Data((kind.rawValue + "|" + key).utf8))
             .map { String(format: "%02x", $0) }.joined()
         self.kind = kind; self.title = title; self.bytes = bytes; self.source = source
@@ -28,15 +28,17 @@ public struct CleanupCandidate: Identifiable, Sendable {
 private enum Source: Sendable {
     case file(FileRecord, keeper: FileRecord?)
     case docker(Socket, String)
+    case image(Socket, DockerImageCopy)
+    case worktree(DevelopmentWorktree)
 }
 
-private struct CleanupError: LocalizedError {
+struct CleanupError: LocalizedError {
     let errorDescription: String?
     init(_ text: String) { errorDescription = text }
     static var changed: Self { Self("候補の状態が変わったか、使用中です。再スキャンしてください。") }
 }
 
-private struct Stamp: Equatable, Sendable {
+struct Stamp: Equatable, Sendable {
     let device: dev_t
     let inode: ino_t
     let size: Int64
@@ -54,7 +56,7 @@ private struct Stamp: Equatable, Sendable {
     var key: String { "\(device)|\(inode)|\(size)|\(modified)|\(modifiedNS)|\(changed)|\(changedNS)" }
 }
 
-private extension URL {
+extension URL {
     // Foundation may enumerate /var or /tmp using its /private spelling.
     // Expand only these system aliases. All other symbolic links fail the identity check.
     var physicalPath: String {
@@ -71,7 +73,7 @@ private extension URL {
     }
 }
 
-private struct FileRecord: Sendable {
+struct FileRecord: Sendable {
     let url: URL
     let stamp: Stamp
     let accessed: Int
@@ -120,22 +122,23 @@ public struct CleanupEngine: Sendable {
     private let brew: URL
     private let modules: URL
     private let socketURL: URL
+    private let projectFolder: URL?
     private let trash: @Sendable (URL) throws -> Void
     private let request: @Sendable (String, String, URL) throws -> Data
 
-    public init() {
+    public init(projectFolder: URL? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.init(brew: home.appendingPathComponent("Library/Caches/Homebrew/downloads"),
                   modules: home.appendingPathComponent("Library/Developer/Xcode/DerivedData/ModuleCache.noindex"),
-                  socketURL: home.appendingPathComponent(".docker/run/docker.sock"),
+                  socketURL: home.appendingPathComponent(".docker/run/docker.sock"), projectFolder: projectFolder,
                   trash: { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) },
                   request: { try Self.curl(socket: $0, method: $1, url: $2) })
     }
 
-    internal init(brew: URL, modules: URL, socketURL: URL,
+    internal init(brew: URL, modules: URL, socketURL: URL, projectFolder: URL? = nil,
                   trash: @escaping @Sendable (URL) throws -> Void,
                   request: @escaping @Sendable (String, String, URL) throws -> Data) {
-        self.brew = brew; self.modules = modules; self.socketURL = socketURL
+        self.brew = brew; self.modules = modules; self.socketURL = socketURL; self.projectFolder = projectFolder
         self.trash = trash; self.request = request
     }
 
@@ -145,6 +148,16 @@ public struct CleanupEngine: Sendable {
         for kind in CleanupKind.allCases where kinds.contains(kind) {
             try Task.checkCancellation()
             switch kind {
+            case .gitWorktree:
+                let project = try DevelopmentCleanup(projectFolder)
+                for tree in try project.worktrees(cutoff: cutoff) {
+                    result.append(CleanupCandidate(kind: kind, title: tree.url.path, bytes: tree.bytes,
+                                                   source: .worktree(tree), key: tree.key))
+                }
+            case .projectBuildCache:
+                for file in try DevelopmentCleanup(projectFolder).buildCache(cutoff: cutoff) {
+                    result.append(Self.candidate(kind, file: file))
+                }
             case .packageCache:
                 for url in try Self.children(brew, optional: true) where Self.bottleName(url.lastPathComponent) {
                     if let file = FileRecord(url), file.old(before: cutoff, checkAccess: true) {
@@ -163,6 +176,13 @@ public struct CleanupEngine: Sendable {
             case .databaseBackup:
                 guard let folder = backupFolder else { throw CleanupError("DBダンプを保管するフォルダを選択してください。") }
                 result += try Self.duplicates(in: folder, cutoff: cutoff)
+            case .dockerImage:
+                let local = try socket()
+                result += try imageStore(local).scan(cutoff: cutoff).map { image in
+                    CleanupCandidate(kind: kind, title: image.tagReference, bytes: image.size,
+                                     source: .image(local, image),
+                                     key: "\(local.device)|\(local.inode)|\(image.id)|\(image.tagReference)|\(image.digest)")
+                }
             case .dockerBuildCache:
                 let socket = try socket()
                 result += try dockerRecords(socket: socket, cutoff: cutoff).map { row in
@@ -181,6 +201,10 @@ public struct CleanupEngine: Sendable {
         switch candidate.source {
         case .none:
             throw CleanupError.changed
+        case .worktree(let tree):
+            return try DevelopmentCleanup(projectFolder).remove(tree, cutoff: cutoff)
+        case let .image(local, image):
+            return try await imageStore(local).remove(image, cutoff: cutoff)
         case let .docker(previous, id):
             let current = try socket()
             guard current == previous, try dockerRecords(socket: current, cutoff: cutoff).contains(where: { $0.ID == id })
@@ -208,16 +232,21 @@ public struct CleanupEngine: Sendable {
             case .compilerCache:
                 valid = parent.deletingLastPathComponent().physicalPath == modules.physicalPath
                     && Self.matches(parent.lastPathComponent, #"^[A-Z0-9]{5,32}$"#) && Self.moduleName(file.url.lastPathComponent)
+            case .projectBuildCache:
+                valid = try DevelopmentCleanup(projectFolder).isIgnoredBuildArtifact(file.url)
             case .databaseBackup:
                 valid = parent.physicalPath == backupFolder?.physicalPath
                     && parent.physicalPath == keeper?.url.deletingLastPathComponent().physicalPath
-            case .dockerBuildCache: valid = false
+            case .dockerBuildCache, .dockerImage, .gitWorktree: valid = false
             }
             guard valid, Self.safeDirectory(parent), let fresh = FileRecord(file.url),
                   fresh.stamp == file.stamp, fresh.old(before: cutoff, checkAccess: keeper == nil),
                   fresh.isIdle else { throw CleanupError.changed }
             let target = try fresh.openLocked(exclusive: true)
             defer { try? target.close() }
+            if candidate.kind == .projectBuildCache {
+                guard try DevelopmentCleanup.hasArtifactHeader(target, url: file.url) else { throw CleanupError.changed }
+            }
             if let keeper {
                 guard let copy = FileRecord(keeper.url), copy.stamp == keeper.stamp, copy.isIdle else {
                     throw CleanupError.changed
@@ -259,7 +288,7 @@ public struct CleanupEngine: Sendable {
         matches(name, #"^[A-Za-z0-9_+.]+-[A-Z0-9]{5,32}\.pcm$"#)
     }
 
-    private static func safeDirectory(_ url: URL) -> Bool {
+    static func safeDirectory(_ url: URL) -> Bool {
         guard url.hasLinkFreePath,
               !url.pathComponents.contains(where: { [".Trash", ".Trashes", ".."].contains($0) }),
               let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .volumeIsLocalKey, .isUbiquitousItemKey]),
@@ -359,6 +388,13 @@ public struct CleanupEngine: Sendable {
         return Socket(path: actual.path, inode: info.st_ino, device: info.st_dev)
     }
 
+    private func imageStore(_ local: Socket) -> DockerImages {
+        DockerImages { method, url in
+            guard try socket() == local else { throw CleanupError.changed }
+            return try request(local.path, method, url)
+        }
+    }
+
     private func dockerRecords(socket: Socket, cutoff: Int) throws -> [DockerRecord] {
         let url = URL(string: "http://localhost/v1.44/system/df?type=build-cache")!
         let bytes = try request(socket.path, "GET", url)
@@ -375,7 +411,7 @@ public struct CleanupEngine: Sendable {
         }
     }
 
-    // Only these two hard-coded Engine endpoints are called, through a local Unix socket.
+    // All Engine requests go through the selected local Unix socket.
     private static func curl(socket: String, method: String, url: URL) throws -> Data {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")

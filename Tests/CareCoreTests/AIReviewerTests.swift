@@ -20,6 +20,16 @@ final class AIReviewerTests: XCTestCase {
         }
     }
 
+    func testDevelopmentCandidatesUseOnlyAnonymousTokensAndKnownKinds() throws {
+        let request = try ReviewRequest([(id: "/fixture/private-linked-tree", category: "gitWorktree", bytes: nil),
+                                         (id: "/fixture/private-build.o", category: "projectBuildCache", bytes: 1024),
+                                         (id: "/fixture/official-image", category: "dockerImage", bytes: 4096)])
+        XCTAssertFalse(String(decoding: request.prompt, as: UTF8.self).contains("/fixture/"))
+        XCTAssertEqual(try request.parse(Data(#"{"approved":["c2","c1","c3"]}"#.utf8)),
+                       ["/fixture/private-linked-tree", "/fixture/private-build.o", "/fixture/official-image"])
+        XCTAssertThrowsError(try ReviewRequest([(id: "other", category: "customShell", bytes: nil)]))
+    }
+
     private func fixture(_ body: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)

@@ -84,7 +84,7 @@ final class CareModelTests: XCTestCase {
         let defaults = makeDefaults()
         let engine = FakeEngine([item("old", .compilerCache), item("keep", .compilerCache)], unavailable: .packageCache)
         let reviewer = FakeReviewer(approved: ["old"])
-        let model = CareModel(defaults: defaults, engine: engine, reviewer: reviewer)
+        let model = CareModel(defaults: defaults, makeEngine: { _ in engine }, reviewer: reviewer)
         XCTAssertFalse(model.prefs.automatic)
         XCTAssertTrue(model.prefs.cpuEnabled)
         XCTAssertTrue(model.prefs.memoryEnabled)
@@ -115,7 +115,7 @@ final class CareModelTests: XCTestCase {
         XCTAssertTrue(model.history.contains { $0.title.contains("検索できませんでした") })
         XCTAssertTrue(model.history.contains { $0.title == "AIが見送り · keep" })
         XCTAssertTrue(model.history.contains { $0.title == "掃除済み · old" })
-        let restored = CareModel(defaults: defaults, engine: engine, reviewer: reviewer)
+        let restored = CareModel(defaults: defaults, makeEngine: { _ in engine }, reviewer: reviewer)
         XCTAssertEqual(restored.history.map(\.id), model.history.map(\.id))
         for seconds in stride(from: 135, through: 170, by: 5) { tick(restored, seconds: seconds) }
         XCTAssertFalse(restored.busy)
@@ -125,7 +125,7 @@ final class CareModelTests: XCTestCase {
     func testManualReviewOnlySeesSelection() async {
         let engine = FakeEngine([item("picked"), item("untouched")])
         let reviewer = FakeReviewer(approved: ["picked"])
-        let model = CareModel(defaults: makeDefaults(), engine: engine, reviewer: reviewer)
+        let model = CareModel(defaults: makeDefaults(), makeEngine: { _ in engine }, reviewer: reviewer)
         model.prefs.kinds = [.packageCache]
         model.prefs.provider = .claude
         let scanned = expectation(description: "候補一覧を表示")
@@ -157,7 +157,7 @@ final class CareModelTests: XCTestCase {
         let done = expectation(description: "中断を記録")
         let engine = FakeEngine([item("selected")])
         let reviewer = FakeReviewer(approved: ["selected"], started: started)
-        let model = CareModel(defaults: makeDefaults(), engine: engine, reviewer: reviewer)
+        let model = CareModel(defaults: makeDefaults(), makeEngine: { _ in engine }, reviewer: reviewer)
         let subscription = onIdle(model, done)
         model.prefs.automatic = true
         for seconds in stride(from: 0, through: 30, by: 5) { tick(model, seconds: seconds) }
@@ -172,7 +172,7 @@ final class CareModelTests: XCTestCase {
     }
 
     func testDisabledTriggersDoNotRun() {
-        let model = CareModel(defaults: makeDefaults(), engine: FakeEngine([]), reviewer: FakeReviewer(approved: []))
+        let model = CareModel(defaults: makeDefaults(), makeEngine: { _ in FakeEngine([]) }, reviewer: FakeReviewer(approved: []))
         model.prefs.automatic = true
         model.prefs.cpuEnabled = false
         model.prefs.memoryEnabled = false
@@ -180,6 +180,46 @@ final class CareModelTests: XCTestCase {
         for seconds in stride(from: 0, through: 60, by: 5) { tick(model, seconds: seconds, sample: poor) }
         XCTAssertFalse(model.busy)
         XCTAssertTrue(model.history.isEmpty)
+    }
+
+    func testProjectSelectionReachesManualAndAutomaticCleaners() async {
+        let defaults = makeDefaults()
+        let repo = URL(fileURLWithPath: "/fixture/selected/project")
+        let engine = FakeEngine([item("cache", .projectBuildCache), item("tree", .gitWorktree)])
+        let reviewer = FakeReviewer(approved: ["cache", "tree"])
+        var scopes: [URL?] = []
+        let model = CareModel(defaults: defaults, makeEngine: { folder in
+            scopes.append(folder)
+            return engine
+        }, reviewer: reviewer)
+        XCTAssertNil(model.prefs.projectFolder)
+        XCTAssertTrue(model.prefs.kinds.isDisjoint(with: [.gitWorktree, .projectBuildCache]))
+        model.prefs.projectFolder = repo
+        model.prefs.kinds = [.gitWorktree, .projectBuildCache]
+
+        let scanned = expectation(description: "手動検索")
+        let scanSubscription = onIdle(model, scanned)
+        model.runScan()
+        await fulfillment(of: [scanned], timeout: 10)
+        scanSubscription.cancel()
+        let manual = expectation(description: "手動掃除")
+        let manualSubscription = onIdle(model, manual)
+        model.reviewSelected()
+        await fulfillment(of: [manual], timeout: 10)
+        manualSubscription.cancel()
+
+        model.prefs.automatic = true
+        let automated = expectation(description: "閾値から自動掃除")
+        let autoSubscription = onIdle(model, automated)
+        for seconds in stride(from: 0, through: 30, by: 5) { tick(model, seconds: seconds) }
+        await fulfillment(of: [automated], timeout: 10)
+        autoSubscription.cancel()
+        XCTAssertEqual(scopes, [repo, repo, repo])
+        let cleaned = await engine.cleaned
+        XCTAssertEqual(cleaned, ["tree", "cache", "tree", "cache"])
+        let restored = CareModel(defaults: defaults)
+        XCTAssertEqual(restored.prefs.projectFolder, repo)
+        XCTAssertEqual(restored.prefs.kinds, [.gitWorktree, .projectBuildCache])
     }
 
     func testLoadingOlderPreferencesPreservesChosenSettings() throws {
@@ -190,10 +230,10 @@ final class CareModelTests: XCTestCase {
         stored.kinds = [.dockerBuildCache]
         let encoded = try JSONEncoder().encode(stored)
         var previous = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        for key in ["cpuEnabled", "memoryEnabled", "diskEnabled"] { previous.removeValue(forKey: key) }
+        for key in ["cpuEnabled", "memoryEnabled", "diskEnabled", "projectFolder"] { previous.removeValue(forKey: key) }
         let defaults = makeDefaults()
         defaults.set(try JSONSerialization.data(withJSONObject: previous), forKey: "preferences.v1")
-        let model = CareModel(defaults: defaults, engine: FakeEngine([]), reviewer: FakeReviewer(approved: []))
+        let model = CareModel(defaults: defaults, makeEngine: { _ in FakeEngine([]) }, reviewer: FakeReviewer(approved: []))
         XCTAssertEqual(model.prefs, stored)
     }
 }

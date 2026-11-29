@@ -1,16 +1,32 @@
 # Mac Resource Care
 
-CPU使用率と空きメモリをメニューバーに表示し、設定した条件が続くと、Claude CodeまたはCodex CLIで候補を審査して掃除するmacOSアプリです。SwiftとAppKit、SwiftUIで実装しています。
+開発用ワークツリーやキャッシュを整理し、Codexのチャットとターミナルのジョブが同時に走りすぎるのを防ぐmacOSアプリです。メニューバーにCPU使用率と空きメモリを表示します。
 
 ## 使い始める
 
-[Apple Silicon版のダウンロード（GitHub Releases）](https://github.com/atsuki-sakai/MacResourceCare/releases/latest)
+**[インストーラーをダウンロード（Apple Silicon・macOS 13以降）](https://github.com/atsuki-sakai/MacResourceCare/releases/latest/download/MacResourceCare-arm64.pkg)**
 
-1. リリースページの「Assets」から `MacResourceCare-arm64.zip` をダウンロードして展開し、「Mac Resource Care.app」を開きます。初回は設定画面が開きます。必要ならアプリケーションフォルダへ移して使えます。配布版はアドホック署名で、Appleの公証は未取得です。
+1. ダウンロードした `MacResourceCare-arm64.pkg` をダブルクリックして「インストール」を選びます。本人の `~/Applications` に入ります。Spotlightで「Mac Resource Care」を開くと初期設定が表示されます。インストーラーは未署名・未公証です。macOSの確認メッセージが表示された場合は、入手元を確認してください。[Appleの案内](https://support.apple.com/ja-jp/102445)
 2. メニューバーの波形アイコンをクリックし、「掃除候補を確認」を選びます。候補の検索はローカルで動きます。
 3. 設定の「AIによる審査」で、ログイン済みのCLIを選びます。Codexはターミナルで `codex login` を実行してChatGPTでログインします。Claudeは `claude auth login` でClaudeの契約アカウントにログインします。審査では選んだサービスの利用枠を使います。利用上限を超えたときの追加利用はアカウント側の設定に従います。[Codexの認証](https://developers.openai.com/codex/auth/)・[Claudeのサブスクリプションと非対話利用](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
 4. 手動で試す場合は「掃除候補」で項目を選び、「AIで審査して掃除…」を押します。処理結果は「履歴」に残ります。
 5. 自動化するには「設定」で開始条件・保管日数・対象を選び、「閾値に達したら自動で掃除」をオンにします。ウインドウを閉じても監視は続きます。終了はメニューバーから操作します。
+
+## デスクトップとターミナルの並列実行を抑える
+
+メニューバーから「ジョブ」を開きます。初期設定は**同時2件**です。CPU使用率が90%以上、または空きメモリが0.5 GiB未満の場合も新しいジョブを待機させます。同じユーザーが登録したジョブは、デスクトップとターミナルを合わせて先着順に開始します。「ジョブ」で上限を変更し、実行中・待機中の一覧を確認できます。
+
+- **Codexデスクトップ**では、Mac Resource Careの「ジョブ」で「Codexデスクトップのチャットも制限」をオンにします。次に、Codexの設定の「Hooks」またはCLIの `/hooks` で、Mac Resource Careの5つのフックを確認して信頼します。新しいターンは開始から終了・中断まで1枠を使います。同じ設定を使うCodex CLIにも適用されます。連携をオフにするとこのアプリの登録を解除します。[Codexのフック仕様](https://developers.openai.com/codex/hooks)
+- **ターミナル**では「ジョブ」で作業フォルダを選び、Codex CLIまたはClaude Codeを起動できます。「ジョブ」画面でショートカットを作成すると、`~/.local/bin` がPATHに含まれるターミナルで `care-run swift build` のように実行できます。以下のフルパスでも使えます。この方法で起動した対話CLIは、終了するまで1枠を使います。
+
+```sh
+"$HOME/Applications/Mac Resource Care.app/Contents/Helpers/care-run" swift build
+"$HOME/Applications/Mac Resource Care.app/Contents/Helpers/care-run" --status
+```
+
+1つのチャットが多数のサブエージェントを起動する場合は、「ジョブ」の「1チャットのサブエージェント上限」で値を指定して適用します。これはCodex自身の設定で、新しいセッションで利用できます。ビルド内部の並列数を抑えたいときは、例えば `care-run swift build -j 2` と指定します。
+
+すでに動いているプロセスは継続します。デスクトップ側では、待機が9分30秒を超えると理由を表示してその投入を中止します。CLIでの待機はCtrl-Cで取り消せます。
 
 ## 初期設定と計測値
 
@@ -35,10 +51,13 @@ CPUはマシン全体のCPU時間の差分です。最初の計測は比較元�
 | --- | --- | --- |
 | Homebrew | 標準のダウンロードキャッシュにある、完成済みのbottleアーカイブ。アクセス日と更新日が保管期間を超えたもの | Finderのゴミ箱から戻すか、Homebrewで再取得 |
 | Xcode | 標準のDerivedData内のModuleCache.noindexにある古いClangモジュール（.pcm） | Finderのゴミ箱から戻すか、次のビルドで再生成 |
+| Gitワークツリー | 指定した主リポジトリの、古くクリーンなdetached作業コピー、および主ブランチに統合済みの `codex/*`・`claude/*` 作業コピー。使用中・ロック中、未追跡・無視対象のファイルがあるもの、復元できない履歴は保持 | 履歴に残るコミットから `git worktree add --detach <新しい作業先> <コミット>`。ブランチ付きは残したブランチからも復元可能 |
+| プロジェクトのビルドキャッシュ | 選択した主リポジトリ内でGitの管理外かつ無視対象になっている、既知のSwiftPMオブジェクトやCargoメタデータ | ゴミ箱から戻すか、ビルド時に再生成 |
 | Docker Desktop | ローカルの標準ソケットで検出した、古く、使用中でも共有中でもない通常のビルドキャッシュ | 元のDockerfile、ビルドコンテキスト、依存先を使って再ビルド。これらが揃っている場合に有効にしてください |
+| Docker公式イメージ | 作成・最終タグ付けから指定日数が経過し、停止中を含む全コンテナが参照していない単一タグの公式イメージ。削除前にDocker Hubへ匿名でリポジトリ名とダイジェストを照会し、手元と同じ内容を取得できることを確認 | 履歴に表示する `docker pull` と `docker tag` で同じ内容・タグを復元 |
 | ローカルDB | 選択フォルダの直下にある既知の形式の静的ダンプ（.sql、.dump、.backup）。内容が一致する複製のうち古いもの | 同じ内容のダンプを少なくとも1部保持。移動した複製もゴミ箱から復元可能 |
 
-ファイルをゴミ箱に移した直後は、ディスクの空き容量はほぼ変わりません。容量を回収するには、Finderのゴミ箱で該当する項目を選んで削除します。Dockerは対象のキャッシュをデーモン側で削除します。コンテナ、イメージの一括削除、ボリューム、稼働中のDB、SQLite本体、プロジェクトのソースは対象外です。
+ファイルをゴミ箱に移した直後は、ディスクの空き容量はほぼ変わりません。容量を回収するには、Finderのゴミ箱で該当する項目を選んで削除します。Git作業コピーとDockerのキャッシュ・イメージは個別に直接削除し、結果を履歴に残します。Dockerコンテナ・ボリューム、稼働中のDB、SQLite本体、主リポジトリのソースは対象外です。
 
 ## AI連携と履歴
 
@@ -55,6 +74,7 @@ macOS 13以降を対象にしています。同梱の実行ファイルはApple 
 ```sh
 swift test
 ./Scripts/build-app.sh
+./Scripts/build-installer.sh
 open "dist/Mac Resource Care.app"
 ```
 
