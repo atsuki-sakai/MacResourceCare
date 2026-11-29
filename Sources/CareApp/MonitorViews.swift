@@ -52,6 +52,49 @@ struct MetricCard: View {
     }
 }
 
+struct DiskCapacitySummary: View {
+    let freeBytes: UInt64?
+    let goalGB: Double?
+
+    private var remaining: String {
+        guard let freeBytes, let goalGB else { return "計測できません" }
+        let shortfall = goalGB - Double(freeBytes) / 1_000_000_000
+        if shortfall <= 0 { return "達成" }
+        if shortfall < 0.1 { return "0.1 GB未満" }
+        return shortfall.formatted(.number.precision(.fractionLength(1))) + " GB"
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 16) {
+                readings
+                Spacer(minLength: 0)
+            }
+            VStack(alignment: .leading, spacing: 8) { readings }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder private var readings: some View {
+        reading("空きディスク", value: freeBytes.map { CareModel.diskCapacity($0) } ?? "計測できません")
+        if let goalGB {
+            reading("目標", value: goalGB.formatted(.number.precision(.fractionLength(0...1))) + " GB")
+            reading("目標まで", value: remaining)
+        }
+    }
+
+    private func reading(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.weight(.semibold).monospacedDigit())
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct MonitorView: View {
     @ObservedObject var model: CareModel
     let openPanel: (PanelTab) -> Void
@@ -75,25 +118,19 @@ struct MonitorView: View {
                            values: model.samples.map { $0.availableMemoryBytes.map(Double.init) },
                            ceiling: Double(ProcessInfo.processInfo.physicalMemory))
             }
-            Label(model.diskGoalLine ?? "空きディスク \(CareModel.diskCapacity(model.sample.freeDiskBytes))",
-                  systemImage: "internaldrive")
-                .font(.callout.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
+            DiskCapacitySummary(freeBytes: model.sample.freeDiskBytes,
+                                goalGB: model.prefs.diskEnabled ? model.prefs.diskGoalGB : nil)
             Divider()
-            Button { openPanel(.jobs) } label: {
-                HStack {
-                    Label(model.workloadAdvice.title, systemImage: "gauge.with.dots.needle.50percent")
-                        .font(.callout.weight(.medium))
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.caption)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
             HStack {
-                Circle().fill(model.prefs.automatic ? Color.teal : Color.secondary).frame(width: 7, height: 7)
-                Text(model.prefs.automatic ? "自動掃除オン" : "自動掃除オフ")
+                Label(model.prefs.automatic ? "自動掃除オン" : "自動掃除オフ",
+                      systemImage: model.prefs.automatic ? "circle.fill" : "circle")
+                    .foregroundStyle(model.prefs.automatic ? Color.teal : Color.secondary)
                 Spacer()
-                Button("履歴") { openPanel(.history) }.buttonStyle(.link)
+                Button("掃除の履歴") { openPanel(.history) }.buttonStyle(.link)
             }
-            Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            if model.busy {
+                Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
             HStack {
                 Button("掃除候補を確認") {
                     openPanel(.candidates)

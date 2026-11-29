@@ -127,9 +127,10 @@ final class CareModelTests: XCTestCase {
     }
 
     func testManualReviewOnlySeesSelection() async {
+        let defaults = makeDefaults()
         let engine = FakeEngine([item("picked"), item("untouched")])
         let reviewer = FakeReviewer(approved: ["picked"])
-        let model = CareModel(defaults: makeDefaults(), makeEngine: { _ in engine }, reviewer: reviewer)
+        let model = CareModel(defaults: defaults, makeEngine: { _ in engine }, reviewer: reviewer)
         model.prefs.kinds = [.packageCache]
         model.prefs.provider = .claude
         let scanned = expectation(description: "候補一覧を表示")
@@ -154,6 +155,9 @@ final class CareModelTests: XCTestCase {
         XCTAssertEqual(providers, [.claude])
         XCTAssertEqual(cleaned, ["picked"])
         XCTAssertEqual(model.candidates.map(\.id), ["untouched"])
+        XCTAssertEqual(model.cleanupResult, "テストで移動を記録")
+        XCTAssertTrue(model.status.contains("掃除 1候補"))
+        XCTAssertEqual(CareModel(defaults: defaults).cleanupResult, model.cleanupResult)
     }
 
     func testUnmetDiskGoalRetriesEmptyScanAndRecordsDecimalShortfall() async {
@@ -225,6 +229,7 @@ final class CareModelTests: XCTestCase {
         let cleaned = await engine.cleaned
         XCTAssertTrue(cleaned.isEmpty)
         XCTAssertTrue(model.history.contains { $0.title == "処理を中断" })
+        XCTAssertEqual(model.cleanupResult, "処理を中止しました")
     }
 
     func testDisabledTriggersDoNotRun() {

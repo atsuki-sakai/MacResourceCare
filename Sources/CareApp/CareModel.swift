@@ -125,7 +125,11 @@ struct HistoryItem: Codable, Identifiable {
     let detail: String
 }
 
-enum PanelTab: String, CaseIterable { case candidates = "掃除候補", jobs = "依頼の目安", history = "履歴", settings = "設定" }
+enum PanelTab: String, CaseIterable {
+    case candidates = "掃除候補"
+    case history = "掃除の履歴"
+    case settings = "設定"
+}
 
 @MainActor
 final class CareModel: ObservableObject {
@@ -140,8 +144,6 @@ final class CareModel: ObservableObject {
     }
     @Published private(set) var sample: ResourceSample
     @Published private(set) var samples: [ResourceSample] = []
-    @Published private(set) var workloadAdvice = WorkloadAdvice.measuring
-    private var measuringWorkload = false
     @Published private(set) var candidates: [CleanupCandidate] = []
     @Published private(set) var scanWarnings: [String] = []
     @Published private(set) var scannedRepositoryCount: Int?
@@ -192,14 +194,6 @@ final class CareModel: ObservableObject {
         sample = reading ?? monitor.sample()
         samples.append(sample)
         if samples.count > 36 { samples.removeFirst() }
-        if reading == nil, !measuringWorkload {
-            measuringWorkload = true
-            let cpu = samples.suffix(3).map(\.cpuPercent)
-            Task {
-                workloadAdvice = await WorkloadAdvice.measure(recentCPUs: cpu)
-                measuringWorkload = false
-            }
-        }
         guard prefs.automatic, !busy, !prefs.kinds.isEmpty else { return }
         if policy.shouldTrigger(sample: sample, cpuThreshold: prefs.cpu, memoryFloorGiB: prefs.memory,
                                 diskFloorGiB: prefs.disk, now: now, cpuEnabled: prefs.cpuEnabled,
@@ -228,6 +222,16 @@ final class CareModel: ObservableObject {
     }
 
     func project(for candidate: CleanupCandidate) -> URL? { sourceProjects[candidate.id] }
+
+    var cleanupResult: String? {
+        for item in history {
+            if item.title.hasPrefix("掃除済み · ") { return item.detail }
+            if item.title.hasPrefix("処理失敗 · ") { return "掃除に失敗しました。\(item.detail)" }
+            if item.title.hasPrefix("AIが見送り · ") { return "AIの審査で見送りました。" }
+            if item.title == "処理を中断" { return item.detail }
+        }
+        return nil
+    }
 
     func runScan(automatic: Bool = false) {
         guard !busy, !prefs.kinds.isEmpty else { return }
@@ -278,6 +282,10 @@ final class CareModel: ObservableObject {
                     }
                 }
                 try Task.checkCancellation()
+                if config.kinds.contains(.rustBuildCache), config.kinds.contains(.projectBuildCache) {
+                    let redundant = CleanupCandidate.redundantBuildCacheIDs(in: groups.flatMap { $0 })
+                    groups = groups.map { $0.filter { !redundant.contains($0.id) } }
+                }
                 let found = groups.flatMap { $0 }
                 candidates = found
                 scanned = true
@@ -348,7 +356,7 @@ final class CareModel: ObservableObject {
             candidates.removeAll { $0.id == candidate.id }
             selected.remove(candidate.id)
         })
-        status = "掃除 \(cleaned)件・見送り \(skipped)件・失敗 \(failed)件"
+        status = "掃除 \(cleaned)候補・見送り \(skipped)候補・失敗 \(failed)候補"
         log("審査完了", detail: "\(config.provider.label) ／ \(status)")
     }
 

@@ -4,6 +4,7 @@ import CareCore
 struct PanelView: View {
     @ObservedObject var model: CareModel
     @State private var confirm = false
+    @State private var showWarnings = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -11,7 +12,7 @@ struct PanelView: View {
                 Image(systemName: "waveform.path.ecg").foregroundStyle(.teal)
                 Text("Mac Resource Care").font(.headline)
                 Spacer()
-                Text("CPU \(CareModel.cpuText(model.sample.cpuPercent))   空き \(CareModel.capacity(model.sample.availableMemoryBytes))")
+                Text("CPU \(CareModel.cpuText(model.sample.cpuPercent))   空きメモリ \(CareModel.capacity(model.sample.availableMemoryBytes))")
                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 22).padding(.vertical, 13)
@@ -22,17 +23,18 @@ struct PanelView: View {
             switch model.tab {
             case .settings: SettingsView(model: model)
             case .history: historyView
-            case .jobs: JobPanelView(advice: model.workloadAdvice)
             case .candidates: candidateView
             }
-            Divider()
-            HStack(spacing: 8) {
-                if model.busy { ProgressView().controlSize(.small) }
-                Text(model.status).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).textSelection(.enabled).help(model.status)
-                Spacer()
-                if model.busy { Button("中止") { model.cancel() }.controlSize(.small) }
-            }.padding(.horizontal, 22).padding(.vertical, 11)
+            if model.busy {
+                Divider()
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(model.status).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2).textSelection(.enabled).help(model.status)
+                    Spacer()
+                    Button("中止") { model.cancel() }.controlSize(.small)
+                }.padding(.horizontal, 22).padding(.vertical, 11)
+            }
         }
         .frame(minWidth: 560, minHeight: 445)
         .alert("選択した\(model.selected.count)件を審査して掃除しますか？", isPresented: $confirm) {
@@ -45,22 +47,39 @@ struct PanelView: View {
 
     private var candidateView: some View {
         VStack(alignment: .leading, spacing: 12) {
+            DiskCapacitySummary(freeBytes: model.sample.freeDiskBytes,
+                                goalGB: model.prefs.diskEnabled ? model.prefs.diskGoalGB : nil)
             HStack {
-                Text("掃除候補").font(.title2.bold())
+                Text(model.scanned ? "掃除候補 \(model.candidates.count)件" : "掃除候補").font(.headline)
                 Spacer()
                 Button("候補を検索") { model.runScan() }.disabled(model.busy || model.prefs.kinds.isEmpty)
             }
-            Text("\(model.prefs.ageDescription)。一度に最大\(ReviewedCleanup.limit)件を審査できます。")
-                .font(.callout).foregroundStyle(.secondary)
-            if let count = model.scannedRepositoryCount {
-                Text("このMacで検出した主リポジトリ  \(count)件").font(.caption).foregroundStyle(.secondary)
+            if let result = model.cleanupResult {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("直近の掃除").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(result)
+                        .font(.callout)
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                        .help(result)
+                }
             }
             if !model.scanWarnings.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(model.scanWarnings, id: \.self) { line in
-                        Label(line, systemImage: "exclamationmark.circle").font(.caption).textSelection(.enabled)
+                DisclosureGroup(isExpanded: $showWarnings) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(model.scanWarnings, id: \.self) { line in
+                                Text(line).font(.caption).textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
                     }
-                }.foregroundStyle(.orange)
+                    .frame(maxHeight: 96)
+                } label: {
+                    Label("検索時の注意 \(model.scanWarnings.count)件", systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                }
             }
             if model.candidates.isEmpty {
                 Spacer()
@@ -68,11 +87,8 @@ struct PanelView: View {
                     Image(systemName: !model.scanWarnings.isEmpty ? "exclamationmark.circle" : model.scanned ? "checkmark.circle" : "magnifyingglass")
                         .font(.largeTitle).foregroundStyle(.secondary)
                     Text(model.busy ? "処理中です" : model.scanned ? model.status : "掃除候補を検索できます")
-                    if model.scanned, let line = model.diskGoalLine {
-                        Text(line).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    if !model.scanned {
-                        Text("検索すると、対象と容量をここで確認できます。")
+                    if !model.busy, !model.scanned {
+                        Text("候補を検索すると、対象と容量をここで確認できます。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }.frame(maxWidth: .infinity)
@@ -97,7 +113,8 @@ struct PanelView: View {
                     }.padding(.vertical, 3)
                 }.listStyle(.inset)
                 HStack {
-                    Text("\(model.selected.count)件を選択").foregroundStyle(.secondary)
+                    Text("\(model.selected.count)件を選択 · 一度に最大\(ReviewedCleanup.limit)件")
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Button("AIで審査して掃除…") { confirm = true }
                         .buttonStyle(.borderedProminent).tint(.teal).disabled(model.selected.isEmpty || model.busy)
@@ -106,23 +123,34 @@ struct PanelView: View {
         }.padding(.horizontal, 22).padding(.bottom, 16)
     }
 
-    @ViewBuilder private var historyView: some View {
-        if model.history.isEmpty {
-            VStack(spacing: 12) {
-                Image(systemName: "clock").font(.largeTitle).foregroundStyle(.secondary)
-                Text("掃除の履歴はまだありません")
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            List(model.history) { event in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .top) {
-                        Text(event.title).fontWeight(.medium)
-                        Spacer()
-                        Text(event.date.formatted(date: .abbreviated, time: .standard)).font(.caption).foregroundStyle(.secondary)
+    private var historyView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("掃除の履歴").font(.headline)
+                Text("掃除の結果や、見送り・失敗の理由を確認できます。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 22)
+            if model.history.isEmpty {
+                Text("まだ記録はありません")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(model.history) { event in
+                    DisclosureGroup {
+                        Text(event.detail)
+                            .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                            .padding(.top, 4)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(event.title).fontWeight(.medium)
+                            Text(event.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
-                    Text(event.detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                }.padding(.vertical, 4)
-            }.listStyle(.inset)
+                    .padding(.vertical, 4)
+                }.listStyle(.inset)
+            }
         }
     }
 }
@@ -133,7 +161,15 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("閾値に達したら自動で掃除", isOn: $model.prefs.automatic)
+                DiskCapacitySummary(freeBytes: model.sample.freeDiskBytes,
+                                    goalGB: model.prefs.diskEnabled ? model.prefs.diskGoalGB : nil)
+                DiskGoalField(enabled: $model.prefs.diskEnabled, goal: $model.prefs.diskGoalGB)
+            } header: { Text("空きディスクの目標") }
+
+            Section {
+                Toggle("条件を満たしたら自動で掃除", isOn: $model.prefs.automatic)
+                Text("空き容量が目標を下回る間は、30分おきに候補を検索します。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("AIによる審査", selection: $model.prefs.provider) {
                     ForEach(AIProvider.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
@@ -142,25 +178,26 @@ struct SettingsView: View {
             } header: { Text("自動掃除") }
 
             Section {
-                HStack {
-                    Toggle("CPU使用率", isOn: $model.prefs.cpuEnabled).toggleStyle(.checkbox)
-                    Spacer()
-                    Stepper("\(Int(model.prefs.cpu))% 以上", value: $model.prefs.cpu, in: 5...100, step: 5)
-                        .disabled(!model.prefs.cpuEnabled)
+                DisclosureGroup("CPU・メモリの開始条件") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Toggle("CPU使用率", isOn: $model.prefs.cpuEnabled).toggleStyle(.checkbox)
+                            Spacer()
+                            Stepper("\(Int(model.prefs.cpu))% 以上", value: $model.prefs.cpu, in: 5...100, step: 5)
+                                .disabled(!model.prefs.cpuEnabled)
+                        }
+                        HStack {
+                            Toggle("空きメモリ", isOn: $model.prefs.memoryEnabled).toggleStyle(.checkbox)
+                            Spacer()
+                            Stepper("\(model.prefs.memory.formatted()) GiB 以下", value: $model.prefs.memory, in: 0.25...128, step: 0.25)
+                                .disabled(!model.prefs.memoryEnabled)
+                        }
+                        Text("条件が30秒続くと検索します。CPU・メモリをきっかけとする再検索は、有効な指標が正常に戻り、前回から30分経過した後です。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 10)
                 }
-                HStack {
-                    Toggle("空きメモリ", isOn: $model.prefs.memoryEnabled).toggleStyle(.checkbox)
-                    Spacer()
-                    Stepper("\(model.prefs.memory.formatted()) GiB 以下", value: $model.prefs.memory, in: 0.25...128, step: 0.25)
-                        .disabled(!model.prefs.memoryEnabled)
-                }
-                DiskGoalField(enabled: $model.prefs.diskEnabled, goal: $model.prefs.diskGoalGB)
-                if let line = model.diskGoalLine {
-                    Text(line).font(.callout.monospacedDigit())
-                }
-                Text("条件が30秒続くと検索します。空きディスクが目標を下回る間は30分ごとに再検索します。CPU・メモリをきっかけとする再検索は、有効な指標が正常に戻り、前回から30分経過した後です。")
-                    .font(.caption).foregroundStyle(.secondary)
-            } header: { Text("開始条件") }
+            } header: { Text("追加の開始条件") }
 
             Section {
                 Stepper("\(model.prefs.days)日以上経過した項目", value: $model.prefs.days, in: 7...365)
@@ -220,20 +257,40 @@ private struct DiskGoalField: View {
     }
 
     var body: some View {
-        HStack {
-            Toggle("空きディスクの目標", isOn: $enabled).toggleStyle(.checkbox)
-            Spacer()
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("空き容量を自動掃除の条件にする", isOn: $enabled).toggleStyle(.checkbox)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    amountField
+                    applyButton
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    amountField
+                    applyButton
+                }
+            }
+            .disabled(!enabled)
+            if enabled, draft != nil, enteredGoal == nil {
+                Text("1 GB以上の数値を入力してください。").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var amountField: some View {
+        HStack(spacing: 6) {
             TextField("目標", text: Binding(get: { draft ?? goal.formatted(style) }, set: { draft = $0 }))
                 .accessibilityLabel("目標の空き容量（GB）")
-                .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 75)
-                .disabled(!enabled)
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(minWidth: 84, idealWidth: 112, maxWidth: 140)
                 .onSubmit { applyGoal() }
-            Text("GB")
-            Button("適用") { applyGoal() }.disabled(!enabled || enteredGoal == nil)
+            Text("GB").fixedSize()
         }
-        if enabled, draft != nil, enteredGoal == nil {
-            Text("1 GB以上の数値を入力してください。").font(.caption).foregroundStyle(.secondary)
-        }
+    }
+
+    private var applyButton: some View {
+        Button("目標を適用") { applyGoal() }.disabled(enteredGoal == nil)
     }
 
     private func applyGoal() {

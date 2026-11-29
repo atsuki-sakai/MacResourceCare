@@ -25,6 +25,19 @@ public struct CleanupCandidate: Identifiable, Sendable {
             .map { String(format: "%02x", $0) }.joined()
         self.kind = kind; self.title = title; self.bytes = bytes; self.source = source
     }
+
+    public static func redundantBuildCacheIDs(in candidates: [Self]) -> Set<String> {
+        guard candidates.contains(where: { $0.kind == .projectBuildCache }) else { return [] }
+        let rustPaths = Set(candidates.flatMap { candidate -> [String] in
+            guard case .rust(let batch) = candidate.source else { return [] }
+            return batch.files.map { $0.url.physicalPath }
+        })
+        return Set(candidates.compactMap { candidate in
+            guard candidate.kind == .projectBuildCache, case .file(let file, _) = candidate.source,
+                  rustPaths.contains(file.url.physicalPath) else { return nil }
+            return candidate.id
+        })
+    }
 }
 
 private enum Source: Sendable {
@@ -203,7 +216,8 @@ public struct CleanupEngine: Sendable {
                 }
             }
         }
-        return result.sorted { ($0.title, $0.id) < ($1.title, $1.id) }
+        let redundant = CleanupCandidate.redundantBuildCacheIDs(in: result)
+        return result.filter { !redundant.contains($0.id) }.sorted { ($0.title, $0.id) < ($1.title, $1.id) }
     }
 
     public func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String {

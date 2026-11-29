@@ -16,13 +16,16 @@ struct RustBuildBatch: Sendable {
 }
 
 private enum RustArtifact {
-    case library, executable, object, dylib
+    case library, executable, object, dylib, metadata
 
     static func identify(_ name: String) -> (kind: Self, crate: String)? {
         // A rustc crate identity is an ASCII crate name followed by its 64-bit hex disambiguator.
         let crate: Substring
         let kind: Self
-        if name.hasPrefix("lib"), name.hasSuffix(".rlib") || name.hasSuffix(".dylib") {
+        if name.hasPrefix("lib"), name.hasSuffix(".rmeta") {
+            kind = .metadata
+            crate = name.dropFirst(3).dropLast(6)
+        } else if name.hasPrefix("lib"), name.hasSuffix(".rlib") || name.hasSuffix(".dylib") {
             kind = name.hasSuffix(".rlib") ? .library : .dylib
             crate = name.dropFirst(3).dropLast(kind == .library ? 5 : 6)
         } else if name.hasSuffix(".rcgu.o"), let dot = name.firstIndex(of: ".") {
@@ -48,6 +51,7 @@ private enum RustArtifact {
     func matches(_ handle: FileHandle) throws -> Bool {
         guard let header = try handle.read(upToCount: 16), header.count == 16 else { return false }
         if self == .library { return header.starts(with: Data("!<arch>\n".utf8)) }
+        if self == .metadata { return header.starts(with: [0x72, 0x75, 0x73, 0x74, 0x00]) }
         let type: UInt8 = self == .object ? 1 : self == .executable ? 2 : 6
         return header.starts(with: [0xcf, 0xfa, 0xed, 0xfe]) && header.suffix(4).elementsEqual([type, 0, 0, 0])
     }

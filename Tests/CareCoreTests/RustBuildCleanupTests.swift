@@ -52,10 +52,12 @@ final class RustBuildCleanupTests: XCTestCase {
     }
 
     private func artifact(_ deps: URL, _ ext: String) throws -> URL {
-        let library = ext == ".rlib" || ext == ".dylib"
+        let library = ext == ".rlib" || ext == ".dylib" || ext == ".rmeta"
         let file = deps.appendingPathComponent((library ? "lib" : "") + crate + ext)
         var header = Array(repeating: UInt8(0), count: 32)
-        if ext == ".rlib" {
+        if ext == ".rmeta" {
+            header.replaceSubrange(0..<5, with: [0x72, 0x75, 0x73, 0x74, 0])
+        } else if ext == ".rlib" {
             header.replaceSubrange(0..<8, with: Data("!<arch>\n".utf8))
         } else {
             header.replaceSubrange(0..<4, with: [0xcf, 0xfa, 0xed, 0xfe])
@@ -82,6 +84,7 @@ final class RustBuildCleanupTests: XCTestCase {
         let deps = try fixture(main), otherDeps = try fixture(linked, "release")
         let rustLibrary = try artifact(deps, ".rlib"), executable = try artifact(deps, "")
         let object = try artifact(deps, ".cargo123.rcgu.o"), dylib = try artifact(otherDeps, ".dylib")
+        let metadata = try artifact(deps, ".rmeta")
         let notes = deps.appendingPathComponent("notes.txt")
         try write(notes, "手書きのメモ")
         let future = try await scan(30)
@@ -89,10 +92,10 @@ final class RustBuildCleanupTests: XCTestCase {
         let candidates = try await scan()
         XCTAssertEqual(candidates.count, 2)
         let first = try XCTUnwrap(candidates.first { $0.title.contains("/primary/") })
-        XCTAssertTrue(first.title.contains("3件"))
+        XCTAssertTrue(first.title.contains("4件"))
         XCTAssertTrue((first.bytes ?? 0) > 0)
         _ = try await engine.clean(first, minimumAgeDays: 0, backupFolder: nil)
-        for file in [rustLibrary, executable, object] { XCTAssertFalse(fileManager.fileExists(atPath: file.path)) }
+        for file in [rustLibrary, executable, object, metadata] { XCTAssertFalse(fileManager.fileExists(atPath: file.path)) }
         for file in [notes, dylib, deps.appendingPathComponent(crate + ".d")] { XCTAssertTrue(fileManager.fileExists(atPath: file.path)) }
         await assertRejected(first)
         let remaining = try await scan()
@@ -132,6 +135,8 @@ final class RustBuildCleanupTests: XCTestCase {
         try write(damaged, "これは実行可能ファイルではありません。")
         let fake = deps.appendingPathComponent("libother-0000000000000000.rlib")
         try fileManager.copyItem(at: file, to: fake)
+        let fakeMetadata = deps.appendingPathComponent("lib" + crate + ".rmeta")
+        try write(fakeMetadata, String(repeating: "invalid", count: 8))
         let initial = try await scan()
         let item = try XCTUnwrap(initial.first)
         XCTAssertTrue(item.title.contains("1件"))
@@ -147,6 +152,31 @@ final class RustBuildCleanupTests: XCTestCase {
         try git(main, ["rm", "--cached", "--", "backend/Cargo.toml"])
         await assertRejected(item)
         for url in [file, fake, damaged] { XCTAssertTrue(fileManager.fileExists(atPath: url.path)) }
+    }
+
+    func testNewCargoBatchSupersedesOnlyMetadataItCovers() async throws {
+        try write(main.appendingPathComponent("Cargo.toml"), "[workspace]\nmembers = []\n")
+        try git(main, ["add", "Cargo.toml"])
+        try git(main, ["commit", "-qm", "root manifest"])
+        let target = main.appendingPathComponent("target")
+        let deps = target.appendingPathComponent("debug/deps")
+        try write(target.appendingPathComponent("CACHEDIR.TAG"), tag)
+        try write(target.appendingPathComponent("debug/.cargo-lock"), "")
+        let dependency = deps.appendingPathComponent(crate + ".d")
+        try write(dependency, dependency.path + ": src/lib.rs\n")
+        let metadata = try artifact(deps, ".rmeta")
+        let legacyOnly = deps.appendingPathComponent("liblegacy-0123456789abcdef.rmeta")
+        try fileManager.copyItem(at: metadata, to: legacyOnly)
+        let old = timeval(tv_sec: Int(Date().timeIntervalSince1970) - 32 * 86400, tv_usec: 0)
+        XCTAssertEqual(utimes(metadata.path, [old, old]), 0)
+        XCTAssertEqual(utimes(legacyOnly.path, [old, old]), 0)
+        let legacy = try await engine.scan(kinds: [.projectBuildCache], minimumAgeDays: 30, backupFolder: nil)
+        XCTAssertEqual(legacy.count, 2)
+        let rust = try await scan(30)
+        let redundant = CleanupCandidate.redundantBuildCacheIDs(in: legacy + rust)
+        XCTAssertEqual(redundant, Set(legacy.filter { $0.title.hasSuffix(metadata.lastPathComponent) }.map(\.id)))
+        let combined = try await engine.scan(kinds: [.projectBuildCache, .rustBuildCache], minimumAgeDays: 30, backupFolder: nil)
+        XCTAssertEqual(Set(combined.map(\.id)), Set((legacy + rust).map(\.id)).subtracting(redundant))
     }
 
     func testActualCargoTestBinaryIsRegeneratedAfterCleanup() async throws {
