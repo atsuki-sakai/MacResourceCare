@@ -152,6 +152,58 @@ final class CareModelTests: XCTestCase {
         XCTAssertEqual(model.candidates.map(\.id), ["untouched"])
     }
 
+    func testUnmetDiskGoalRetriesEmptyScanAndRecordsDecimalShortfall() async {
+        let defaults = makeDefaults()
+        let engine = FakeEngine([])
+        let reviewer = FakeReviewer(approved: [])
+        let model = CareModel(defaults: defaults, makeEngine: { _ in engine }, reviewer: reviewer)
+        model.prefs.automatic = true
+        model.prefs.diskEnabled = true
+        model.prefs.diskGoalGB = 200
+        model.prefs.kinds = [.compilerCache]
+        let lowDisk = ResourceSample(cpuPercent: 5, availableMemoryBytes: 8 << 30, freeDiskBytes: 43_000_000_000)
+        var nextTick = 0
+        for trigger in [30, 1830] {
+            for seconds in stride(from: nextTick, to: trigger, by: 5) {
+                tick(model, seconds: seconds, sample: lowDisk)
+                XCTAssertFalse(model.busy)
+            }
+            let done = expectation(description: "空き不足時の検索が完了")
+            let subscription = onIdle(model, done)
+            tick(model, seconds: trigger, sample: lowDisk)
+            await fulfillment(of: [done], timeout: 10)
+            subscription.cancel()
+            nextTick = trigger + 5
+        }
+        let scans = await engine.scanned
+        XCTAssertEqual(scans, [[.compilerCache], [.compilerCache]])
+        let reviewed = await reviewer.reviewed
+        XCTAssertTrue(reviewed.isEmpty)
+        let completed = model.history.filter { $0.title == "掃除候補はありません" }
+        XCTAssertEqual(completed.count, 2)
+        for record in completed {
+            XCTAssertTrue(record.detail.contains("30日以上"))
+            XCTAssertTrue(record.detail.contains("候補は0件"))
+            XCTAssertTrue(record.detail.contains("43.0 GB"))
+            XCTAssertTrue(record.detail.contains("目標 200.0 GB"))
+            XCTAssertTrue(record.detail.contains("あと157.0 GB"))
+        }
+        XCTAssertEqual(CareModel(defaults: defaults).prefs.disk, 200_000_000_000 / 1_073_741_824.0)
+    }
+
+    func testAllSearchesFailWithoutReportingZeroCandidates() async {
+        let engine = FakeEngine([], unavailable: .compilerCache)
+        let model = CareModel(defaults: makeDefaults(), makeEngine: { _ in engine })
+        model.prefs.kinds = [.compilerCache]
+        let done = expectation(description: "検索失敗の履歴を記録")
+        let subscription = onIdle(model, done)
+        model.runScan()
+        await fulfillment(of: [done], timeout: 10)
+        subscription.cancel()
+        XCTAssertTrue(model.history.first?.detail.contains("候補の有無は不明") == true)
+        XCTAssertEqual(model.scanWarnings.count, 1)
+    }
+
     func testDisablingAutomationWhileReviewingPreventsCleanup() async {
         let started = expectation(description: "AI審査が開始")
         let done = expectation(description: "中断を記録")

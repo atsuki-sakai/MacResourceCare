@@ -62,8 +62,12 @@ struct PanelView: View {
             if model.candidates.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
-                    Image(systemName: model.scanned ? "checkmark.circle" : "magnifyingglass").font(.largeTitle).foregroundStyle(.teal)
-                    Text(model.busy ? "処理中です" : model.scanned ? "表示する候補はありません" : "掃除候補を検索できます")
+                    Image(systemName: !model.scanWarnings.isEmpty ? "exclamationmark.circle" : model.scanned ? "checkmark.circle" : "magnifyingglass")
+                        .font(.largeTitle).foregroundStyle(.secondary)
+                    Text(model.busy ? "処理中です" : model.scanned ? model.status : "掃除候補を検索できます")
+                    if model.scanned, let line = model.diskGoalLine {
+                        Text(line).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    }
                     if !model.scanned {
                         Text("検索すると、対象と容量をここで確認できます。")
                             .font(.caption).foregroundStyle(.secondary)
@@ -146,13 +150,11 @@ struct SettingsView: View {
                     Stepper("\(model.prefs.memory.formatted()) GiB 以下", value: $model.prefs.memory, in: 0.25...128, step: 0.25)
                         .disabled(!model.prefs.memoryEnabled)
                 }
-                HStack {
-                    Toggle("空きディスク", isOn: $model.prefs.diskEnabled).toggleStyle(.checkbox)
-                    Spacer()
-                    Stepper("\(Int(model.prefs.disk)) GiB 以下", value: $model.prefs.disk, in: 1...1024, step: 1)
-                        .disabled(!model.prefs.diskEnabled)
+                DiskGoalField(enabled: $model.prefs.diskEnabled, goal: $model.prefs.diskGoalGB)
+                if let line = model.diskGoalLine {
+                    Text(line).font(.callout.monospacedDigit())
                 }
-                Text("いずれかの条件が30秒続くと開始します。次の自動掃除は正常値に戻った後、前回から30分以上経過してからです。ファイルの掃除はディスクが対象で、RAMの解放や高負荷プロセスの終了は行いません。")
+                Text("条件が30秒続くと検索します。空きディスクが目標を下回る間は30分ごとに再検索します。CPU・メモリをきっかけとする再検索は、有効な指標が正常に戻り、前回から30分経過した後です。")
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("開始条件") }
 
@@ -180,6 +182,46 @@ struct SettingsView: View {
             } header: { Text("掃除の対象") }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct DiskGoalField: View {
+    @Binding var enabled: Bool
+    @Binding var goal: Double
+    @State private var draft: String?
+
+    private let style = FloatingPointFormatStyle<Double>.number.grouping(.never).precision(.fractionLength(0...1))
+
+    private var enteredGoal: Double? {
+        guard let draft else { return nil }
+        let input = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")
+        guard let value = Double(input),
+              value >= 1, value <= Double(UInt64.max) / 1_000_000_000 else { return nil }
+        return value
+    }
+
+    var body: some View {
+        HStack {
+            Toggle("空きディスクの目標", isOn: $enabled).toggleStyle(.checkbox)
+            Spacer()
+            TextField("目標", text: Binding(get: { draft ?? goal.formatted(style) }, set: { draft = $0 }))
+                .accessibilityLabel("目標の空き容量（GB）")
+                .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 75)
+                .disabled(!enabled)
+                .onSubmit { applyGoal() }
+            Text("GB")
+            Button("適用") { applyGoal() }.disabled(!enabled || enteredGoal == nil)
+        }
+        if enabled, draft != nil, enteredGoal == nil {
+            Text("1 GB以上の数値を入力してください。").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func applyGoal() {
+        guard enabled, let enteredGoal else { return }
+        goal = enteredGoal
+        draft = nil
     }
 }
 

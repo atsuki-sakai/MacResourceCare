@@ -29,12 +29,44 @@ final class ResourceMonitorTests: XCTestCase {
         XCTAssertNotNil(first.freeDiskBytes)
     }
 
-    func testEveryThresholdFiresAtExactBoundaryAfterThirtySeconds() {
-        for breach in [sample(cpu: 90), sample(memory: 2), sample(disk: 10)] {
+    func testCPUAndMemoryFireOnceAtExactBoundaryAfterThirtySeconds() {
+        for breach in [sample(cpu: 90), sample(memory: 2)] {
             var policy = ThresholdPolicy()
             for t in stride(from: 0, to: 30, by: 5) { XCTAssertFalse(check(&policy, breach, t)) }
             XCTAssertTrue(check(&policy, breach, 30))
             for t in stride(from: 35, through: 2000, by: 5) { XCTAssertFalse(check(&policy, breach, t)) }
+        }
+    }
+
+    func testDiskBelowGoalRetriesEveryThirtyMinutesUntilGoalIsReached() {
+        let goalBytes: UInt64 = 200_000_000_000
+        var policy = ThresholdPolicy()
+        var triggers: [Int] = []
+        for seconds in stride(from: 0, through: 6000, by: 5) {
+            let bytes = seconds < 3650 ? goalBytes - 1 : goalBytes
+            let value = ResourceSample(cpuPercent: 95, availableMemoryBytes: 0, freeDiskBytes: bytes)
+            if policy.shouldTrigger(sample: value, cpuThreshold: 90, memoryFloorGiB: 2,
+                                    diskFloorGiB: Double(goalBytes) / Double(gib),
+                                    now: start.addingTimeInterval(Double(seconds))) {
+                triggers.append(seconds)
+            }
+        }
+        // High CPU and low memory persist after the disk target has been reached.
+        XCTAssertEqual(triggers, [30, 1830, 3630])
+    }
+
+    func testDiskRetryRequiresFreshSustainedReadingsAfterSleepOrMissingSample() {
+        for simulateSleep in [true, false] {
+            var policy = ThresholdPolicy()
+            let breach = sample(cpu: 95, disk: 9)
+            for t in stride(from: 0, to: 30, by: 5) { XCTAssertFalse(check(&policy, breach, t)) }
+            XCTAssertTrue(check(&policy, breach, 30))
+            if !simulateSleep {
+                for t in stride(from: 35, to: 1825, by: 5) { XCTAssertFalse(check(&policy, breach, t)) }
+                XCTAssertFalse(check(&policy, sample(cpu: 95, disk: nil), 1825))
+            }
+            for t in stride(from: 1830, to: 1860, by: 5) { XCTAssertFalse(check(&policy, breach, t)) }
+            XCTAssertTrue(check(&policy, breach, 1860))
         }
     }
 
@@ -53,11 +85,11 @@ final class ResourceMonitorTests: XCTestCase {
 
     func testRecoveryRequiresObservedNormalAndRespectsCooldown() {
         var policy = ThresholdPolicy()
-        for t in stride(from: 0, to: 30, by: 5) { XCTAssertFalse(check(&policy, sample(disk: 0), t)) }
-        XCTAssertTrue(check(&policy, sample(disk: 0), 30))
-        XCTAssertFalse(check(&policy, sample(disk: nil), 35))
+        for t in stride(from: 0, to: 30, by: 5) { XCTAssertFalse(check(&policy, sample(memory: 0), t)) }
+        XCTAssertTrue(check(&policy, sample(memory: 0), 30))
+        XCTAssertFalse(check(&policy, sample(memory: nil), 35))
         // Missing data and sleep do not re-arm a latched episode.
-        for t in stride(from: 1400, through: 1850, by: 5) { XCTAssertFalse(check(&policy, sample(disk: 0), t)) }
+        for t in stride(from: 1400, through: 1850, by: 5) { XCTAssertFalse(check(&policy, sample(memory: 0), t)) }
         XCTAssertFalse(check(&policy, sample(), 1855))
         for t in stride(from: 1860, to: 1890, by: 5) { XCTAssertFalse(check(&policy, sample(cpu: 100), t)) }
         XCTAssertTrue(check(&policy, sample(cpu: 100), 1890))
@@ -98,5 +130,6 @@ final class ResourceMonitorTests: XCTestCase {
         XCTAssertFalse(cpuOnly(10, at: 35))
         for t in stride(from: 1800, to: 1830, by: 5) { XCTAssertFalse(cpuOnly(100, at: t)) }
         XCTAssertTrue(cpuOnly(100, at: 1830))
+        for t in stride(from: 1835, through: 4000, by: 5) { XCTAssertFalse(cpuOnly(100, at: t)) }
     }
 }

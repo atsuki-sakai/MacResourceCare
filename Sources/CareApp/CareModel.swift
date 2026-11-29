@@ -48,6 +48,12 @@ struct Preferences: Codable, Equatable {
 }
 
 extension Preferences {
+    // Stored preferences use GiB. Display and edit disk goals in decimal GB.
+    var diskGoalGB: Double {
+        get { disk * 1_073_741_824 / 1_000_000_000 }
+        set { disk = newValue * 1_000_000_000 / 1_073_741_824 }
+    }
+
     init(from decoder: Decoder) throws {
         let stored = try decoder.container(keyedBy: CodingKeys.self)
         automatic = try stored.decode(Bool.self, forKey: .automatic)
@@ -194,11 +200,19 @@ final class CareModel: ObservableObject {
                     }
                 }
                 selected = Set(batch.map(\.id))
-                status = found.isEmpty ? "掃除候補はありません" : "掃除候補 \(found.count)件"
+                if groups.isEmpty {
+                    status = "掃除候補を確認できませんでした"
+                } else {
+                    status = found.isEmpty ? "掃除候補はありません" : "掃除候補 \(found.count)件"
+                }
                 if !scanWarnings.isEmpty { status += "（検索できなかった対象が\(scanWarnings.count)種類）" }
-                if automatic {
-                    if batch.isEmpty { log(status, detail: "自動検索が完了しました。") }
-                    else { try await apply(batch, config: config, engine: engine) }
+                if found.isEmpty {
+                    let detail = groups.isEmpty
+                        ? "選択したすべての対象で検索に失敗したため、候補の有無は不明です。"
+                        : "検索できた対象で、\(config.days)日以上経過し、安全に掃除できると確認した候補は0件でした。"
+                    log(status, detail: [detail, diskGoalLine].compactMap { $0 }.joined(separator: " "))
+                } else if automatic {
+                    try await apply(batch, config: config, engine: engine)
                 }
             } catch { finishWith(error) }
         }
@@ -265,7 +279,23 @@ final class CareModel: ObservableObject {
     func cancel() { task?.cancel() }
 
     var measurementLine: String {
-        "CPU \(Self.cpuText(sample.cpuPercent)) ／ 空きメモリ \(Self.capacity(sample.availableMemoryBytes)) ／ 空きディスク \(Self.capacity(sample.freeDiskBytes))"
+        let disk = diskGoalLine ?? "空きディスク \(Self.diskCapacity(sample.freeDiskBytes))"
+        return "CPU \(Self.cpuText(sample.cpuPercent)) ／ 空きメモリ \(Self.capacity(sample.availableMemoryBytes)) ／ \(disk)"
+    }
+
+    var diskGoalLine: String? {
+        guard prefs.diskEnabled else { return nil }
+        let goal = String(format: "%.1f GB", prefs.diskGoalGB)
+        guard let bytes = sample.freeDiskBytes else { return "空きディスクは計測できませんでした（目標 \(goal)）" }
+        let shortfall = prefs.diskGoalGB - Double(bytes) / 1_000_000_000
+        let current = "空きディスク \(Self.diskCapacity(bytes)) ／ 目標 \(goal)"
+        guard shortfall > 0 else { return "\(current)（達成）" }
+        let amount = shortfall < 0.1 ? "0.1 GB未満" : String(format: "%.1f GB", shortfall)
+        return "\(current)（あと\(amount)）"
+    }
+
+    static func diskCapacity(_ bytes: UInt64?) -> String {
+        bytes.map { String(format: "%.1f GB", Double($0) / 1_000_000_000) } ?? "—"
     }
 
     static func cpuText(_ value: Double?) -> String {

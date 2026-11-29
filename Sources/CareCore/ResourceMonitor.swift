@@ -149,7 +149,7 @@ public struct ThresholdPolicy: Sendable {
                     ? sample.availableMemoryBytes.map { Double($0) / giB <= memoryFloorGiB } : nil
             case .disk:
                 breach = diskFloorGiB.isFinite && diskFloorGiB >= 0
-                    ? sample.freeDiskBytes.map { Double($0) / giB <= diskFloorGiB } : nil
+                    ? sample.freeDiskBytes.map { Double($0) / giB < diskFloorGiB } : nil
             }
             if breach == true {
                 if breachStarts[metric] == nil { breachStarts[metric] = now }
@@ -160,9 +160,12 @@ public struct ThresholdPolicy: Sendable {
             if breach != false { allNormal = false }
         }
         if allNormal { firedDuringEpisode = false }
-        guard !firedDuringEpisode,
-              lastTrigger.map({ now.timeIntervalSince($0) >= 30 * 60 }) ?? true,
-              breachStarts.values.contains(where: { now.timeIntervalSince($0) >= 30 }) else { return false }
+        guard lastTrigger.map({ now.timeIntervalSince($0) >= 30 * 60 }) ?? true else { return false }
+        // New cleanup candidates can appear while free disk space remains below the target.
+        let sustainedBreach = breachStarts.contains { metric, start in
+            (!firedDuringEpisode || metric == .disk) && now.timeIntervalSince(start) >= 30
+        }
+        guard sustainedBreach else { return false }
         firedDuringEpisode = true
         lastTrigger = now
         return true

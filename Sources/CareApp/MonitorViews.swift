@@ -75,11 +75,9 @@ struct MonitorView: View {
                            values: model.samples.map { $0.availableMemoryBytes.map(Double.init) },
                            ceiling: Double(ProcessInfo.processInfo.physicalMemory))
             }
-            HStack {
-                Label("空きディスク", systemImage: "internaldrive").foregroundStyle(.secondary)
-                Spacer()
-                Text(CareModel.capacity(model.sample.freeDiskBytes)).monospacedDigit()
-            }
+            Label(model.diskGoalLine ?? "空きディスク \(CareModel.diskCapacity(model.sample.freeDiskBytes))",
+                  systemImage: "internaldrive")
+                .font(.callout.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
             Divider()
             HStack {
                 Circle().fill(model.prefs.automatic ? Color.teal : Color.secondary).frame(width: 7, height: 7)
