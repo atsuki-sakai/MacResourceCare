@@ -14,9 +14,7 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/R
 for part in MacOS/MacResourceCare Helpers/care-run Helpers/care-codex-hook; do
     executable="$bundle/Contents/$part"
     install -m 755 "$bin/$(basename "$part")" "$executable"
-    if codesign --display "$executable" >/dev/null 2>&1; then
-        codesign --remove-signature "$executable"
-    fi
+    # Keep the linker signature in place while stripping to preserve the Mach-O layout.
     strip -S -x "$executable"
     codesign --force --sign - "$executable"
 done
