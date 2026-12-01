@@ -14,6 +14,7 @@ extension CleanupKind {
         case .mergedWorktree: return "他のブランチの統合済みワークツリー"
         case .projectBuildCache: return "プロジェクトのビルドキャッシュ"
         case .rustBuildCache: return "Rustのビルド生成物"
+        case .aiTemporaryFiles: return "Claude Code・Codexの一時ファイル"
         }
     }
 
@@ -27,6 +28,7 @@ extension CleanupKind {
         case .gitWorktree, .mergedWorktree: return "arrow.triangle.branch"
         case .projectBuildCache: return "wrench.and.screwdriver"
         case .rustBuildCache: return "shippingbox"
+        case .aiTemporaryFiles: return "sparkles"
         }
     }
 
@@ -72,11 +74,13 @@ extension Preferences {
     }
 
     func age(for kind: CleanupKind) -> Int {
-        kind == .rustBuildCache ? (rustDays ?? days) : days
+        if kind == .rustBuildCache { return rustDays ?? days }
+        // Dumps and individual build files are moved to the Trash and are only compared after a day.
+        return kind == .databaseBackup || kind == .projectBuildCache ? max(1, days) : days
     }
 
     var ageDescription: String {
-        let standard = "\(days)日以上経過した項目"
+        let standard = days == 0 ? "経過日数を問わない項目" : "\(days)日以上経過した項目"
         guard kinds.contains(.rustBuildCache), let rustDays, rustDays != days else { return standard }
         let rust = rustDays == 0 ? "Rust生成物は使用終了後から対象" : "Rust生成物は\(rustDays)日以上"
         return kinds == [.rustBuildCache] ? rust : "\(standard)（\(rust)）"
@@ -147,6 +151,8 @@ private struct DiskCapacityUnavailable: LocalizedError {
 
 @MainActor
 final class CareModel: ObservableObject {
+    static let historyLimit = 20
+
     @Published var prefs: Preferences {
         didSet {
             guard oldValue != prefs else { return }
@@ -195,7 +201,8 @@ final class CareModel: ObservableObject {
         self.readDiskSpace = readDiskSpace
         policy = ThresholdPolicy(lastTrigger: defaults.object(forKey: "lastAutomatic") as? Date)
         prefs = defaults.data(forKey: "preferences.v1").flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
-        history = defaults.data(forKey: "history.v1").flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) } ?? []
+        history = Array((defaults.data(forKey: "history.v1")
+            .flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) } ?? []).prefix(Self.historyLimit))
         sample = monitor.sample()
     }
 
@@ -489,7 +496,7 @@ final class CareModel: ObservableObject {
 
     private func log(_ title: String, detail: String) {
         history.insert(HistoryItem(title: title, detail: detail), at: 0)
-        history = Array(history.prefix(100))
+        history = Array(history.prefix(Self.historyLimit))
         if let data = try? JSONEncoder().encode(history) { defaults.set(data, forKey: "history.v1") }
     }
 

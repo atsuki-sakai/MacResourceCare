@@ -23,10 +23,27 @@ final class DevelopmentCleanupTests: XCTestCase {
         try write("Cargo.toml", "[package]\nname = \"sample\"\n", directory: main)
         try git(main, ["add", "."])
         try git(main, ["commit", "-m", "fixture"])
+        engine = makeEngine(pullRequests: { _, _ in false })
+    }
+
+    private func makeEngine(pullRequests: @escaping PullRequestLookup) -> CleanupEngine {
         let trash = bin!
-        engine = CleanupEngine(brew: sandbox, modules: sandbox, socketURL: sandbox, projectFolder: main,
+        return CleanupEngine(brew: sandbox, modules: sandbox, socketURL: sandbox, projectFolder: main,
             trash: { url in try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(url.lastPathComponent)) },
-            request: { _, _, _ in throw CocoaError(.featureUnsupported) })
+            request: { _, _, _ in throw CocoaError(.featureUnsupported) },
+            pullRequests: pullRequests, worktreeBackups: sandbox.appendingPathComponent("backups"))
+    }
+
+    /// A bare repository stands in for GitHub; the remote URL is switched to github.com after pushing.
+    private func publish(_ worktree: URL, branch: String) throws {
+        let remote = sandbox.appendingPathComponent("remote.git")
+        if !FileManager.default.fileExists(atPath: remote.path) {
+            try git(sandbox, ["init", "--bare", "-q", remote.path])
+            try git(main, ["remote", "add", "origin", remote.path])
+        }
+        try git(main, ["config", "remote.origin.url", remote.path])
+        try git(worktree, ["push", "-q", "-u", "origin", branch])
+        try git(main, ["config", "remote.origin.url", "https://github.com/example/sample.git"])
     }
 
     override func tearDownWithError() throws {
@@ -191,8 +208,6 @@ final class DevelopmentCleanupTests: XCTestCase {
         let branch = try tree("branch", branch: true)
         let dirty = try tree("dirty")
         try write("file.txt", "uncommitted", directory: dirty)
-        let ignored = try tree("ignored")
-        try write("ignored.txt", "keep ignored", directory: ignored)
         let untracked = try tree("untracked")
         try write("untracked.md", "keep", directory: untracked)
         let locked = try tree("locked")
@@ -212,8 +227,64 @@ final class DevelopmentCleanupTests: XCTestCase {
         let handle = try FileHandle(forReadingFrom: node)
         defer { try? handle.close() }
         _ = try tree("new")
-        for t in [branch, dirty, ignored, untracked, locked, hiddenChanges, unique, reflogOnly, active] { try age(t) }
+        for t in [branch, dirty, untracked, locked, hiddenChanges, unique, reflogOnly, active] { try age(t) }
         let found = try await search(.gitWorktree)
+        XCTAssertTrue(found.isEmpty, "\(found.map(\.title))")
+    }
+
+    func testPushedBranchWithPullRequestIsRemovedAtOnceAfterBackingUpIgnoredSettings() async throws {
+        let finished = try tree("finished")
+        try git(finished, ["switch", "-c", "claude/finished"])
+        try write("file.txt", "work under review\n", directory: finished)
+        try git(finished, ["commit", "-am", "pull request work"])
+        try publish(finished, branch: "claude/finished")
+        let tip = try git(finished, ["rev-parse", "HEAD"])
+        try write("ignored.txt", "SECRET=local\n", directory: finished)
+        let target = finished.appendingPathComponent("target/debug")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try write("build.bin", "regenerable", directory: target)
+        let asked = LockedList()
+        engine = makeEngine(pullRequests: { repository, branch in
+            asked.append(repository + " " + branch)
+            return branch == "claude/finished"
+        })
+
+        // Written just now and never integrated into main, yet finished because it is pushed with a pull request.
+        let found = try await engine.scan(kinds: [.gitWorktree], minimumAgeDays: 30, backupFolder: nil)
+        XCTAssertEqual(found.map(\.title), [finished.physicalPath])
+        XCTAssertEqual(asked.values.first, "example/sample claude/finished")
+        let message = try await engine.clean(try XCTUnwrap(found.first), minimumAgeDays: 30, backupFolder: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finished.path))
+        XCTAssertEqual(try git(main, ["rev-parse", "refs/heads/claude/finished"]), tip)
+        let backups = sandbox.appendingPathComponent("backups/primary")
+        let saved = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: backups.path).first)
+        let copy = backups.appendingPathComponent(saved).appendingPathComponent("files/ignored.txt")
+        XCTAssertEqual(try String(contentsOf: copy), "SECRET=local\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backups.appendingPathComponent(saved + "/files/target").path))
+        XCTAssertTrue(message.contains(backups.appendingPathComponent(saved).path))
+    }
+
+    func testPullRequestPathRequiresPushedHeadCommittedWorkAndAPullRequest() async throws {
+        let unpushed = try tree("unpushed")
+        try git(unpushed, ["switch", "-c", "claude/unpushed"])
+        try write("file.txt", "pushed\n", directory: unpushed)
+        try git(unpushed, ["commit", "-am", "pushed"])
+        try publish(unpushed, branch: "claude/unpushed")
+        try write("file.txt", "local only\n", directory: unpushed)
+        try git(unpushed, ["commit", "-am", "not pushed yet"])
+        let untracked = try tree("untracked")
+        try git(untracked, ["switch", "-c", "claude/untracked"])
+        try write("file.txt", "pushed\n", directory: untracked)
+        try git(untracked, ["commit", "-am", "pushed"])
+        try publish(untracked, branch: "claude/untracked")
+        try write("notes.md", "not committed", directory: untracked)
+        let noRequest = try tree("no-request")
+        try git(noRequest, ["switch", "-c", "claude/no-request"])
+        try write("file.txt", "pushed without a pull request\n", directory: noRequest)
+        try git(noRequest, ["commit", "-am", "pushed"])
+        try publish(noRequest, branch: "claude/no-request")
+        engine = makeEngine(pullRequests: { _, branch in branch != "claude/no-request" })
+        let found = try await engine.scan(kinds: [.gitWorktree], minimumAgeDays: 30, backupFolder: nil)
         XCTAssertTrue(found.isEmpty, "\(found.map(\.title))")
     }
 
@@ -266,4 +337,11 @@ final class DevelopmentCleanupTests: XCTestCase {
         for url in [later, tracked, other, text, rust] { XCTAssertTrue(FileManager.default.fileExists(atPath: url.path)) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: bin.appendingPathComponent(first.lastPathComponent).path))
     }
+}
+
+private final class LockedList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    var values: [String] { lock.lock(); defer { lock.unlock() }; return items }
+    func append(_ value: String) { lock.lock(); items.append(value); lock.unlock() }
 }

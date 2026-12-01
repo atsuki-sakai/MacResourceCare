@@ -208,7 +208,7 @@ final class CleanupTests: XCTestCase {
                           ["LastUsedAt": "2099-01-01T00:00:00Z"], ["ID": "not.a.valid.identifier"],
                           ["ID": "abcdefghijk99999999", "LastUsedAt": recent]]
         let data = try JSONSerialization.data(withJSONObject: ["BuildCache": [row] + unsafeRows.map { row.merging($0) { _, b in b } }])
-        func testEngine(until: String) -> CleanupEngine {
+        func testEngine(until: String?) -> CleanupEngine {
             makeEngine { path, method, url in
                 XCTAssertEqual(path, socket)
                 if method == "GET" {
@@ -220,9 +220,12 @@ final class CleanupTests: XCTestCase {
                 let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
                 XCTAssertEqual(items.first { $0.name == "all" }?.value, "false")
                 let filters = try XCTUnwrap(items.first { $0.name == "filters" }?.value)
-                XCTAssertEqual(try JSONDecoder().decode([String: [String]].self, from: Data(filters.utf8)),
-                               ["until": [until], "type": ["regular"], "private": [], "id": ["^" + id + "$"]])
-                return try JSONSerialization.data(withJSONObject: ["CachesDeleted": [id], "SpaceReclaimed": 1024])
+                let decoded = try JSONDecoder().decode([String: [String]].self, from: Data(filters.utf8))
+                let target = try XCTUnwrap(decoded["id"]?.first).dropFirst().dropLast()
+                var expected = ["type": ["regular"], "private": [], "id": ["^" + target + "$"]]
+                if let until { expected["until"] = [until] }
+                XCTAssertEqual(decoded, expected)
+                return try JSONSerialization.data(withJSONObject: ["CachesDeleted": [String(target)], "SpaceReclaimed": 1024])
             }
         }
         engine = testEngine(until: "720h")
@@ -230,10 +233,11 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(items.count, 1)
         let item = try XCTUnwrap(items.first)
         _ = try await engine.clean(item, minimumAgeDays: 30, backupFolder: nil)
-        engine = testEngine(until: "24h")
+        // With no retention period, the cache used an hour ago is also unused and can go at once.
+        engine = testEngine(until: nil)
         let immediate = try await engine.scan(kinds: [.dockerBuildCache], minimumAgeDays: 0, backupFolder: nil)
-        XCTAssertEqual(immediate.map(\.id), items.map(\.id))
-        _ = try await engine.clean(try XCTUnwrap(immediate.first), minimumAgeDays: 0, backupFolder: nil)
+        XCTAssertEqual(Set(immediate.map(\.title)), ["Docker ビルドキャッシュ abcdefghijk0", "Docker ビルドキャッシュ abcdefghijk9"])
+        for candidate in immediate { _ = try await engine.clean(candidate, minimumAgeDays: 0, backupFolder: nil) }
         let active = try JSONSerialization.data(withJSONObject: ["BuildCache": [row.merging(["InUse": true]) { _, b in b }]])
         engine = makeEngine { _, method, _ in
             XCTAssertEqual(method, "GET")

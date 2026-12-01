@@ -1,5 +1,6 @@
-import SwiftUI
 import CareCore
+import ServiceManagement
+import SwiftUI
 
 struct PanelView: View {
     @ObservedObject var model: CareModel
@@ -126,7 +127,7 @@ struct PanelView: View {
             }
         } message: {
             if cleanupToGoal {
-                Text("設定で選んだ対象を検索し、\(model.prefs.provider.label)の承認と安全検査を通ったものを直接削除します。再生成できるキャッシュは新しいものも調べます。Dockerは24時間以上経過した項目、Gitは最後の更新から3時間以上の安全なワークツリーが対象です。DBダンプは対象外です。空き容量が目標に達するか、候補を処理し終えると止まります。")
+                Text("設定で選んだ対象を検索し、\(model.prefs.provider.label)の承認と安全検査を通ったものを直接削除します。再生成できるキャッシュは新しいものも調べます。Gitワークツリーは、PRがあってpush済みなら更新直後でも、それ以外は最後の更新から3時間以上たったものが対象です。終了したセッションのClaude Code・Codexの一時ファイルも対象です。DBダンプは対象外です。空き容量が目標に達するか、候補を処理し終えると止まります。")
             } else {
                 Text("\(model.prefs.provider.label)が承認し、実行直前の検査を通過した項目を処理します。Rust生成物・Dockerの対象・Gitワークツリーは直接削除します。他のキャッシュファイルとダンプはゴミ箱に移動します。")
             }
@@ -217,6 +218,10 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
+                LaunchAtLoginToggle()
+            } header: { Text("起動") }
+
+            Section {
                 DiskCapacitySummary(freeBytes: model.sample.freeDiskBytes,
                                     goalGB: model.prefs.diskEnabled ? model.prefs.diskGoalGB : nil)
                 DiskGoalField(enabled: $model.prefs.diskEnabled, goal: $model.prefs.diskGoalGB)
@@ -260,8 +265,9 @@ struct SettingsView: View {
             } header: { Text("負荷の高いバックグラウンドアプリ") }
 
             Section {
-                Stepper("\(model.prefs.days)日以上経過した項目", value: $model.prefs.days, in: 7...365)
-                Text("通常の検索と自動掃除の保管期間です。「目標まで今すぐ掃除…」では種類ごとに短い保管期間で調べます。")
+                Stepper(model.prefs.days == 0 ? "経過日数を問わずすぐ掃除" : "\(model.prefs.days)日以上経過した項目",
+                        value: $model.prefs.days, in: 0...365)
+                Text("通常の検索と自動掃除の保管期間です。0日にすると、使用中でなければ作られた直後の項目も掃除します。DBダンプとプロジェクトのビルドキャッシュは1日以上たったものを調べます。")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(CleanupKind.allCases, id: \.self) { kind in
                     Toggle(isOn: Binding(get: { model.prefs.kinds.contains(kind) }, set: { flag in
@@ -286,12 +292,12 @@ struct SettingsView: View {
                     Text("主リポジトリと登録済みワークツリーのCargoビルド生成物を検索します。0日にすると、使用を終えた生成物も対象になります。削除した生成物は次のビルドで作り直します。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if model.prefs.kinds.contains(.gitWorktree) {
-                    Text("古く、変更のない作業コピーが対象です。ブランチ付きは codex/・claude/ で始まり、主リポジトリで開いているブランチに統合済みの場合に限ります。削除後もブランチを保持します。")
+                if model.prefs.kinds.contains(.gitWorktree) || model.prefs.kinds.contains(.mergedWorktree) {
+                    Text("変更がすべてコミット済みで、使用中でない作業コピーを削除します。push済みでGitHubにPR（状態は問わない）があるブランチは、更新した直後でも対象です。主リポジトリのブランチに統合済みのものは保管期間を過ぎてから対象にします。PRの確認にはログイン済みのGitHub CLI（gh）を使います。.env など無視している設定ファイルは「~/Library/Application Support/MacResourceCare/worktree-backups」に退避し、target や node_modules などの作り直せる生成物は削除します。ブランチは保持します。「不要なGitワークツリー」は codex/・claude/ で始まるブランチ、「他のブランチ」はそれ以外が対象です。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if model.prefs.kinds.contains(.mergedWorktree) {
-                    Text("他の名前のブランチも、主リポジトリで開いているブランチに統合済みで、変更・使用中のファイルがない場合に作業コピーを削除します。ブランチは保持します。")
+                if model.prefs.kinds.contains(.aiTemporaryFiles) {
+                    Text("終了したClaude Codeのセッションの一時フォルダと、どのプロセスも使っていないCodexの一時ファイルを削除します。動いているセッションのファイルと、10分以内に書き込まれたファイルは残します。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("ファイルはゴミ箱から戻せます。ディスク容量を回収するにはFinderで該当項目を削除してください。Dockerは元のDockerfile・ビルド元ファイル・依存先を使って再ビルドできる場合に有効にしてください。DBは指定フォルダに内容が一致するダンプを1部以上残します。")
@@ -299,6 +305,44 @@ struct SettingsView: View {
             } header: { Text("掃除の対象") }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct LaunchAtLoginToggle: View {
+    @State private var enabled = SMAppService.mainApp.status == .enabled
+    @State private var needsApproval = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Macへのログイン時に起動", isOn: Binding(get: { enabled }, set: { update($0) }))
+            if needsApproval {
+                HStack {
+                    Text("システム設定の「ログイン項目」で許可すると有効になります。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("システム設定を開く") { SMAppService.openSystemSettingsLoginItems() }
+                        .buttonStyle(.link).font(.caption)
+                }
+            }
+            if let failure { Text(failure).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+        }
+        .onAppear(perform: refresh)
+    }
+
+    private func update(_ on: Bool) {
+        failure = nil
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            failure = "設定を変更できませんでした。\(error.localizedDescription)"
+        }
+        refresh()
+    }
+
+    private func refresh() {
+        let status = SMAppService.mainApp.status
+        enabled = status == .enabled || status == .requiresApproval
+        needsApproval = status == .requiresApproval
     }
 }
 

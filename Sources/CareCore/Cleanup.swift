@@ -6,6 +6,7 @@ public enum CleanupKind: String, CaseIterable, Codable, Sendable {
     case rustBuildCache
     case mergedWorktree
     case packageCache, compilerCache, dockerBuildCache, databaseBackup, gitWorktree, projectBuildCache, dockerImage
+    case aiTemporaryFiles
 }
 
 public struct CleanupCandidate: Identifiable, Sendable {
@@ -40,6 +41,9 @@ public struct CleanupCandidate: Identifiable, Sendable {
             var info = stat()
             guard lstat(tree.url.physicalPath, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return false }
             device = info.st_dev
+        case .ai(let batch):
+            guard let entry = batch.entries.first else { return false }
+            device = entry.stamp.device
         case .docker, .image, nil:
             return true
         }
@@ -67,6 +71,7 @@ private enum Source: Sendable {
     case docker(Socket, String)
     case image(Socket, DockerImageCopy)
     case worktree(DevelopmentWorktree)
+    case ai(AITemporaryBatch)
 }
 
 struct CleanupError: LocalizedError {
@@ -164,6 +169,9 @@ public struct CleanupEngine: Sendable {
     private let projectFolder: URL?
     private let trash: @Sendable (URL) throws -> Void
     private let request: @Sendable (String, String, URL) throws -> Data
+    private let pullRequests: PullRequestLookup
+    private let worktreeBackups: URL
+    private let aiFiles: AITemporaryFiles
 
     public init(projectFolder: URL? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -176,9 +184,19 @@ public struct CleanupEngine: Sendable {
 
     internal init(brew: URL, modules: URL, socketURL: URL, projectFolder: URL? = nil,
                   trash: @escaping @Sendable (URL) throws -> Void,
-                  request: @escaping @Sendable (String, String, URL) throws -> Data) {
+                  request: @escaping @Sendable (String, String, URL) throws -> Data,
+                  pullRequests: @escaping PullRequestLookup = GitHubPullRequests.lookup,
+                  worktreeBackups: URL = GitHubPullRequests.defaultBackupRoot,
+                  aiFiles: AITemporaryFiles = .standard) {
         self.brew = brew; self.modules = modules; self.socketURL = socketURL; self.projectFolder = projectFolder
         self.trash = trash; self.request = request
+        self.pullRequests = pullRequests; self.worktreeBackups = worktreeBackups; self.aiFiles = aiFiles
+    }
+
+    private func worktrees(_ kind: CleanupKind, minimumAgeDays: Int) throws -> DevelopmentCleanup {
+        try DevelopmentCleanup(projectFolder, otherMergedBranches: kind == .mergedWorktree,
+                               requireMergedDetached: minimumAgeDays == 0, pullRequests: pullRequests,
+                               backupRoot: worktreeBackups)
     }
 
     public func scan(kinds: Set<CleanupKind>, minimumAgeDays: Int, backupFolder: URL?) async throws -> [CleanupCandidate] {
@@ -193,11 +211,14 @@ public struct CleanupEngine: Sendable {
             let direct = minimumAgeDays == 0
             switch kind {
             case .gitWorktree, .mergedWorktree:
-                let project = try DevelopmentCleanup(projectFolder, otherMergedBranches: kind == .mergedWorktree,
-                                                     requireMergedDetached: minimumAgeDays == 0)
-                for tree in try project.worktrees(cutoff: cutoff) {
+                for tree in try worktrees(kind, minimumAgeDays: minimumAgeDays).worktrees(cutoff: cutoff) {
                     result.append(CleanupCandidate(kind: kind, title: tree.url.path, bytes: tree.bytes,
                                                    source: .worktree(tree), key: tree.key))
+                }
+            case .aiTemporaryFiles:
+                for batch in try aiFiles.scan() {
+                    result.append(CleanupCandidate(kind: kind, title: batch.title, bytes: batch.bytes,
+                                                   source: .ai(batch), key: batch.key))
                 }
             case .rustBuildCache:
                 for batch in try DevelopmentCleanup(projectFolder).rustBatches(cutoff: cutoff) {
@@ -259,8 +280,9 @@ public struct CleanupEngine: Sendable {
         case .rust(let batch):
             return try DevelopmentCleanup(projectFolder).removeRustBatch(batch, cutoff: cutoff)
         case .worktree(let tree):
-            return try DevelopmentCleanup(projectFolder, otherMergedBranches: candidate.kind == .mergedWorktree,
-                                          requireMergedDetached: minimumAgeDays == 0).remove(tree, cutoff: cutoff)
+            return try worktrees(candidate.kind, minimumAgeDays: minimumAgeDays).remove(tree, cutoff: cutoff)
+        case .ai(let batch):
+            return try aiFiles.remove(batch)
         case let .image(local, image):
             return try await imageStore(local).remove(image, cutoff: cutoff)
         case let .docker(previous, id):
@@ -268,8 +290,9 @@ public struct CleanupEngine: Sendable {
             guard current == previous, try dockerRecords(socket: current, cutoff: cutoff).contains(where: { $0.ID == id })
             else { throw CleanupError.changed }
             // Moby treats the id selector as a regular expression. Anchor the opaque ID.
-            let filters = ["id": ["^" + id + "$"], "type": ["regular"], "private": [],
-                           "until": ["\(max(1, minimumAgeDays) * 24)h"]]
+            var filters = ["id": ["^" + id + "$"], "type": ["regular"], "private": []]
+            // With no retention period, any record that is not in use may go; the scan already checked InUse.
+            if minimumAgeDays > 0 { filters["until"] = ["\(minimumAgeDays * 24)h"] }
             let json = try JSONEncoder().encode(filters)
             var endpoint = URLComponents(string: "http://localhost/v1.44/build/prune")!
             endpoint.queryItems = [URLQueryItem(name: "all", value: "false"),
@@ -298,7 +321,8 @@ public struct CleanupEngine: Sendable {
             case .databaseBackup:
                 valid = parent.physicalPath == backupFolder?.physicalPath
                     && parent.physicalPath == keeper?.url.deletingLastPathComponent().physicalPath
-            case .rustBuildCache, .dockerBuildCache, .dockerImage, .gitWorktree, .mergedWorktree: valid = false
+            case .rustBuildCache, .dockerBuildCache, .dockerImage, .gitWorktree, .mergedWorktree, .aiTemporaryFiles:
+                valid = false
             }
             guard valid, Self.safeDirectory(parent), let fresh = FileRecord(file.url),
                   fresh.stamp == file.stamp, fresh.old(before: cutoff, checkAccess: keeper == nil),
@@ -350,8 +374,6 @@ public struct CleanupEngine: Sendable {
         }
         if days == 0 {
             switch kind {
-            case .dockerBuildCache, .dockerImage:
-                return now - 24 * 3_600
             case .gitWorktree, .mergedWorktree:
                 return now - 3 * 3_600
             default:

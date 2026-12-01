@@ -69,11 +69,12 @@ private struct ProcessCPUSample {
         return (cpuTicks - previous.cpuTicks) / Double(timestamp - previous.timestamp) * 100
     }
 
-    static func measure(_ pids: [pid_t]) async -> [pid_t: Double] {
+    /// Average CPU over the window, so a brief spike does not outrank steady background load.
+    static func measure(_ pids: [pid_t], seconds: UInt64 = 5) async -> [pid_t: Double] {
         await Task.detached(priority: .utility) {
             let initial = pids.compactMap { pid in Self.read(pid).map { (pid, $0) } }
             guard !initial.isEmpty else { return [:] }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             return Dictionary(uniqueKeysWithValues: initial.compactMap { pid, sample in
                 Self.read(pid)?.percent(since: sample).map { (pid, $0) }
             })
@@ -95,7 +96,7 @@ struct BackgroundCPUView: View {
     @State private var selected: BackgroundApp?
     @State private var confirming = false
 
-    private static let minimumCPU = 50.0
+    private static let shownCount = 5
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -110,7 +111,7 @@ struct BackgroundCPUView: View {
             }
             if let status { Text(status).font(.callout).foregroundStyle(.secondary) }
             if !rows.isEmpty {
-                Text("アプリ本体が使用したCPUを1コア換算で表示しています。")
+                Text("5秒間の平均CPU使用率（1コア換算）が高い上位\(Self.shownCount)件です。")
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(rows) { row in
                     HStack(spacing: 10) {
@@ -133,7 +134,7 @@ struct BackgroundCPUView: View {
             Button("キャンセル", role: .cancel) {}
             Button("通常終了を依頼", role: .destructive) { Task { await terminate(app) } }
         } message: { app in
-            Text("\(app.name)のCPU使用率と起動状態を再確認し、通常終了を依頼します。未保存の変更があれば、アプリ側で保存してください。")
+            Text("\(app.name)の起動状態を再確認し、通常終了を依頼します。未保存の変更があれば、アプリ側で保存してください。")
         }
     }
 
@@ -153,17 +154,14 @@ struct BackgroundCPUView: View {
             return
         }
         let readings = await ProcessCPUSample.measure(apps.map(\.id))
-        rows = apps.compactMap { app in
-            guard let cpu = readings[app.id], cpu >= Self.minimumCPU,
-                  Self.currentApplication(matching: app) != nil else { return nil }
+        rows = Array(apps.compactMap { app in
+            guard let cpu = readings[app.id], Self.currentApplication(matching: app) != nil else { return nil }
             return Measurement(app: app, cpu: cpu)
-        }.sorted { $0.cpu > $1.cpu }
+        }.sorted { $0.cpu > $1.cpu }.prefix(Self.shownCount))
         if readings.isEmpty {
             status = "アプリのCPU使用率を取得できませんでした。"
         } else if readings.count < apps.count {
             status = "一部のアプリはCPU使用率を取得できませんでした。"
-        } else if rows.isEmpty {
-            status = "1コア換算で50%以上を使っているアプリはありません。"
         }
     }
 
@@ -172,11 +170,9 @@ struct BackgroundCPUView: View {
         guard model.isCPUPinned, !measuring else { return }
         measuring = true
         defer { measuring = false }
-        let readings = await ProcessCPUSample.measure([target.id])
-        guard model.isCPUPinned, let cpu = readings[target.id], cpu >= Self.minimumCPU,
-              let application = Self.currentApplication(matching: target) else {
+        guard model.isCPUPinned, let application = Self.currentApplication(matching: target) else {
             rows.removeAll { $0.id == target.id }
-            status = "負荷や起動状態が変わったため、終了は見送りました。"
+            status = "起動状態が変わったため、終了は見送りました。"
             return
         }
         if application.terminate() {

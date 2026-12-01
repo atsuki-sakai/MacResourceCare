@@ -372,6 +372,22 @@ final class CareModelTests: XCTestCase {
         XCTAssertEqual(model.prefs, stored)
     }
 
+    func testZeroDayRetentionKeepsTrashedKindsAtOneDayAndHistoryKeepsTwentyEntries() throws {
+        var prefs = Preferences()
+        prefs.days = 0
+        XCTAssertEqual(prefs.age(for: .packageCache), 0)
+        XCTAssertEqual(prefs.age(for: .dockerBuildCache), 0)
+        XCTAssertEqual(prefs.age(for: .databaseBackup), 1)
+        XCTAssertEqual(prefs.age(for: .projectBuildCache), 1)
+        XCTAssertEqual(prefs.ageDescription, "経過日数を問わない項目")
+
+        let defaults = makeDefaults()
+        let stored = (0..<30).map { HistoryItem(title: "記録 \($0)", detail: "") }
+        defaults.set(try JSONEncoder().encode(stored), forKey: "history.v1")
+        let model = CareModel(defaults: defaults, makeEngine: { _ in FakeEngine([]) }, reviewer: FakeReviewer(approved: []))
+        XCTAssertEqual(model.history.map(\.title), stored.prefix(20).map(\.title))
+    }
+
     func testMultipleRepositoriesRouteEachCleanupAndOnlyScanGlobalCachesOnce() async {
         let defaults = makeDefaults()
         let first = URL(fileURLWithPath: "/fixture/first")
