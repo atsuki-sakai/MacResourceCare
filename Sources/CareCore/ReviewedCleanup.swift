@@ -47,5 +47,6 @@ public struct ReviewedCleanup: Sendable {
                 await record(candidate, .failed(error.localizedDescription))
             }
         }
+        try Task.checkCancellation()
     }
 }

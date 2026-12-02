@@ -23,9 +23,11 @@ private actor FakeEngine: CleanupServicing {
         return items.filter { kinds.contains($0.kind) }
     }
 
-    func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String {
+    func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?,
+               onProgress: CleanupProgressHandler?) async throws -> String {
         cleaned.append(candidate.id)
         cleanAges.append(minimumAgeDays)
+        if candidate.kind == .rustBuildCache { await onProgress?(128, 256) }
         return "テストで移動を記録"
     }
 }
@@ -409,9 +411,13 @@ final class CareModelTests: XCTestCase {
         XCTAssertEqual(model.project(for: item("rust", .rustBuildCache)), second)
         let cleanup = expectation(description: "選んだ項目のリポジトリで処理")
         let completion = onIdle(model, cleanup)
+        var cleanupStatus: [String] = []
+        let progress = model.$status.sink { cleanupStatus.append($0) }
         model.reviewSelected()
         await fulfillment(of: [cleanup], timeout: 10)
         completion.cancel()
+        progress.cancel()
+        XCTAssertTrue(cleanupStatus.contains { $0.contains("128 / 256ファイルを処理済み") })
         let globalScans = await global.scanned
         let aCleaned = await a.cleaned, bCleaned = await b.cleaned
         let aAges = await a.cleanAges, bAges = await b.cleanAges

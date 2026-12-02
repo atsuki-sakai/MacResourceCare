@@ -113,7 +113,8 @@ extension Preferences {
 
 protocol CleanupServicing: Sendable {
     func scan(kinds: Set<CleanupKind>, minimumAgeDays: Int, backupFolder: URL?) async throws -> [CleanupCandidate]
-    func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String
+    func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?,
+               onProgress: CleanupProgressHandler?) async throws -> String
 }
 
 extension CleanupEngine: CleanupServicing {}
@@ -335,7 +336,11 @@ final class CareModel: ObservableObject {
                     let locations = scopes(for: kind, config: resolved)
                     for (index, folder) in locations.enumerated() {
                         try Task.checkCancellation()
-                        if folder != nil { status = "\(kind.label)・リポジトリ \(index + 1) / \(locations.count)件を確認中…" }
+                        if folder != nil {
+                            status = "\(kind.label)・リポジトリ \(index + 1) / \(locations.count)件を確認中…"
+                        } else {
+                            status = "\(kind.label)の候補を検索中…"
+                        }
                         guard let engine = engines[folder] else { throw ReviewBatchError.invalidSelection }
                         do {
                             let group = try await engine.scan(kinds: [kind], minimumAgeDays: mode.age(for: kind, config: config), backupFolder: config.backupFolder)
@@ -462,7 +467,10 @@ final class CareModel: ObservableObject {
             try Task.checkCancellation()
             status = "掃除中… \(candidate.title)"
             guard let engine = engines[sourceProjects[candidate.id]] else { throw ReviewBatchError.invalidSelection }
-            return try await engine.clean(candidate, minimumAgeDays: mode.age(for: candidate.kind, config: config), backupFolder: config.backupFolder)
+            return try await engine.clean(candidate, minimumAgeDays: mode.age(for: candidate.kind, config: config),
+                                          backupFolder: config.backupFolder, onProgress: { [weak self] completed, total in
+                await self?.showCleanupProgress(completed, total: total, title: candidate.title)
+            })
         }, record: { [self] candidate, outcome in
             switch outcome {
             case .cleaned(let message):
@@ -500,7 +508,16 @@ final class CareModel: ObservableObject {
         if let data = try? JSONEncoder().encode(history) { defaults.set(data, forKey: "history.v1") }
     }
 
-    func cancel() { task?.cancel() }
+    private func showCleanupProgress(_ completed: Int, total: Int, title: String) {
+        guard !Task.isCancelled else { return }
+        status = "掃除中… \(completed) / \(total)ファイルを処理済み\n\(title)"
+    }
+
+    func cancel() {
+        guard let task else { return }
+        task.cancel()
+        status = "処理を中止しています…"
+    }
 
     var measurementLine: String {
         let disk = diskGoalLine ?? "空きディスク \(Self.diskCapacity(sample.freeDiskBytes))"

@@ -200,7 +200,8 @@ extension DevelopmentCleanup {
         }.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }
     }
 
-    func removeRustBatch(_ batch: RustBuildBatch, cutoff: Int) throws -> String {
+    func removeRustBatch(_ batch: RustBuildBatch, cutoff: Int,
+                         onProgress: CleanupProgressHandler? = nil) async throws -> String {
         let checkout = batch.checkout, profile = batch.profile
         let target = batch.manifest.deletingLastPathComponent().appendingPathComponent("target", isDirectory: true)
         let deps = profile.appendingPathComponent("deps", isDirectory: true)
@@ -209,47 +210,64 @@ extension DevelopmentCleanup {
               ["debug", "release"].contains(profile.lastPathComponent), profile.deletingLastPathComponent().path == target.path,
               try isCargoTarget(target, checkout: checkout), CleanupEngine.safeDirectory(deps),
               let locks = CargoLocks(profile, forRemoval: true) else { throw CleanupError.changed }
-        return try withExtendedLifetime(locks) {
-            // Rebuild the allowlist under Cargo's locks. New files are never silently added to an approved batch.
-            let fresh = try rustFiles(in: deps, tree: checkout, cutoff: cutoff)
-            let current = Dictionary(uniqueKeysWithValues: fresh.map { ($0.url.path, $0.stamp) })
-            guard !batch.files.isEmpty, batch.files.allSatisfy({ current[$0.url.path] == $0.stamp }),
-                  try isCargoTarget(target, checkout: checkout) else { throw CleanupError.changed }
-            return try unlinkRustFiles(batch.files, in: deps)
-        }
+        defer { withExtendedLifetime(locks) {} }
+        var directoryIdentity = stat()
+        guard lstat(deps.physicalPath, &directoryIdentity) == 0,
+              directoryIdentity.st_mode & S_IFMT == S_IFDIR else { throw CleanupError.changed }
+
+        // Rebuild the allowlist under Cargo's locks. New files are never silently added to an approved batch.
+        let fresh = try rustFiles(in: deps, tree: checkout, cutoff: cutoff)
+        let current = Dictionary(uniqueKeysWithValues: fresh.map { ($0.url.path, $0.stamp) })
+        guard !batch.files.isEmpty, batch.files.allSatisfy({ current[$0.url.path] == $0.stamp }),
+              try isCargoTarget(target, checkout: checkout) else { throw CleanupError.changed }
+        return try await unlinkRustFiles(batch.files, in: deps, directoryIdentity: directoryIdentity,
+                                        onProgress: onProgress)
     }
 
     private func dependenciesAreIdle(_ deps: URL) throws -> Bool {
-        // Includes open descriptors, memory mappings and running executables in this directory.
-        let usage = try CommandOutput.run("/usr/sbin/lsof", ["-nP", "-t", "+d", deps.path])
+        // Keep warnings visible despite -t so a failed inspection cannot authorize deletion.
+        let usage = try CommandOutput.run("/usr/sbin/lsof", ["-nP", "-t", "+w", "+d", deps.path])
         return usage.code == 1 && usage.data.isEmpty && usage.errors.isEmpty
     }
 
-    private func unlinkRustFiles(_ files: [FileRecord], in deps: URL) throws -> String {
-        guard try dependenciesAreIdle(deps) else { throw CleanupError.changed }
-        let directory = Darwin.open(deps.physicalPath, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard directory >= 0 else { throw CleanupError.changed }
-        defer { close(directory) }
+    private func unlinkRustFiles(_ files: [FileRecord], in deps: URL, directoryIdentity: stat,
+                                 onProgress: CleanupProgressHandler?) async throws -> String {
+        let filesPerCheck = 128
         var removed = 0
         var bytes: Int64 = 0
         do {
-            for file in files {
+            for start in stride(from: 0, to: files.count, by: filesPerCheck) {
+                await onProgress?(removed, files.count)
                 try Task.checkCancellation()
-                let name = file.url.lastPathComponent
-                guard file.isIdle else { throw CleanupError.changed }
-                let handle = try file.openLocked(exclusive: true)
-                defer { try? handle.close() }
-                var info = stat()
-                guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
-                      info.st_uid == getuid(), info.st_nlink == 1, Stamp(info) == file.stamp,
-                      unlinkat(directory, name, 0) == 0 else { throw CleanupError.changed }
-                removed += 1
-                bytes += file.allocatedBytes
+                // Probe the directory before opening our own descriptor so lsof can detect other users.
+                guard try dependenciesAreIdle(deps) else { throw CleanupError.changed }
+                let directory = Darwin.open(deps.physicalPath, O_DIRECTORY | O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                guard directory >= 0 else { throw CleanupError.changed }
+                defer { close(directory) }
+                var directoryInfo = stat()
+                guard fstat(directory, &directoryInfo) == 0,
+                      directoryInfo.st_dev == directoryIdentity.st_dev,
+                      directoryInfo.st_ino == directoryIdentity.st_ino else { throw CleanupError.changed }
+
+                let end = min(start + filesPerCheck, files.count)
+                for file in files[start..<end] {
+                    try Task.checkCancellation()
+                    let name = file.url.lastPathComponent
+                    let handle = try file.openLocked(exclusive: true)
+                    defer { try? handle.close() }
+                    var info = stat()
+                    guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                          info.st_uid == getuid(), info.st_nlink == 1, Stamp(info) == file.stamp,
+                          unlinkat(directory, name, 0) == 0 else { throw CleanupError.changed }
+                    removed += 1
+                    bytes += file.allocatedBytes
+                }
             }
         } catch {
             guard removed > 0 else { throw error }
             throw CleanupError("Rustビルド成果物を\(removed)件削除した後に中断しました。残りは再検索してください。")
         }
+        await onProgress?(removed, files.count)
         return "Rustビルド成果物を\(removed)件削除しました（割当容量 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))）。"
     }
 }

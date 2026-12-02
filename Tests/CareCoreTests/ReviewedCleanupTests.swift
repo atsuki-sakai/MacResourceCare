@@ -65,4 +65,23 @@ final class ReviewedCleanupTests: XCTestCase {
             XCTFail("Cancellation must propagate")
         } catch { XCTAssertTrue(error is CancellationError) }
     }
+
+    func testCancellationOnFinalCandidateRecordsPartialResultBeforeThrowing() async throws {
+        let partial = "128件削除した後に中断"
+        let job = Task {
+            var recorded: [String] = []
+            do {
+                try await ReviewedCleanup.run(candidates: [item("a")], approve: { _ in ["a"] }, clean: { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    throw CleanupError(partial)
+                }, record: { _, result in
+                    if case let .failed(detail) = result { recorded.append(detail) }
+                })
+                XCTFail("最終候補の処理でも中止を伝える必要があります")
+            } catch is CancellationError {}
+            return recorded
+        }
+        let recorded = try await job.value
+        XCTAssertEqual(recorded, [partial])
+    }
 }

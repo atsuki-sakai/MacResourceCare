@@ -94,7 +94,12 @@ final class RustBuildCleanupTests: XCTestCase {
         let first = try XCTUnwrap(candidates.first { $0.title.contains("/primary/") })
         XCTAssertTrue(first.title.contains("4件"))
         XCTAssertTrue((first.bytes ?? 0) > 0)
-        _ = try await engine.clean(first, minimumAgeDays: 0, backupFolder: nil)
+        let progress = RustCleanupProgressProbe()
+        _ = try await engine.clean(first, minimumAgeDays: 0, backupFolder: nil) { completed, total in
+            await progress.record(completed, total: total)
+        }
+        let updates = await progress.updates
+        XCTAssertEqual(updates, ["0/4", "4/4"])
         for file in [rustLibrary, executable, object, metadata] { XCTAssertFalse(fileManager.fileExists(atPath: file.path)) }
         for file in [notes, dylib, deps.appendingPathComponent(crate + ".d")] { XCTAssertTrue(fileManager.fileExists(atPath: file.path)) }
         await assertRejected(first)
@@ -125,6 +130,48 @@ final class RustBuildCleanupTests: XCTestCase {
         try write(file, "置き換えました")
         await assertRejected(item)
         XCTAssertTrue(fileManager.fileExists(atPath: file.path))
+    }
+
+    func testRustCleanupStopsBeforeNextGroupWhenArtifactBecomesBusy() async throws {
+        let deps = try fixture(main)
+        let artifacts = try (0..<130).map { index in
+            try artifact(deps, String(format: ".unit%03d.rcgu.o", index))
+        }
+        let candidates = try await scan()
+        let item = try XCTUnwrap(candidates.first)
+        XCTAssertEqual(candidates.count, 1)
+        XCTAssertTrue(item.title.contains("130件"))
+
+        let progress = RustCleanupProgressProbe(fileToHold: artifacts[129])
+        do {
+            _ = try await engine.clean(item, minimumAgeDays: 0, backupFolder: nil) { completed, total in
+                await progress.record(completed, total: total)
+            }
+            XCTFail("使用中の成果物を含むグループには進まない")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("128件削除した後に中断"))
+        }
+        let updates = await progress.updates
+        let isHoldingFile = await progress.isHoldingFile
+        XCTAssertEqual(updates, ["0/130", "128/130"])
+        XCTAssertTrue(isHoldingFile)
+        XCTAssertTrue(artifacts.prefix(128).allSatisfy { !fileManager.fileExists(atPath: $0.path) })
+        XCTAssertTrue(artifacts.suffix(2).allSatisfy { fileManager.fileExists(atPath: $0.path) })
+    }
+
+    private actor RustCleanupProgressProbe {
+        let fileToHold: URL?
+        private var held: FileHandle?
+        private(set) var updates: [String] = []
+
+        init(fileToHold: URL? = nil) { self.fileToHold = fileToHold }
+
+        var isHoldingFile: Bool { held != nil }
+
+        func record(_ completed: Int, total: Int) {
+            updates.append("\(completed)/\(total)")
+            if completed == 128, let fileToHold { held = try? FileHandle(forReadingFrom: fileToHold) }
+        }
     }
 
     func testIgnoreScopeMarkerManifestAndDependencyProvenanceAreRevalidated() async throws {

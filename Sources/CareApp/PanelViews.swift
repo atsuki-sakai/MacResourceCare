@@ -46,7 +46,7 @@ struct PanelView: View {
             DiskCapacitySummary(freeBytes: model.sample.freeDiskBytes,
                                 goalGB: model.prefs.diskEnabled ? model.prefs.diskGoalGB : nil)
             cleanupActions
-            if let result = model.cleanupResult {
+            if !model.busy, let result = model.cleanupResult {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("直近の掃除").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     Text(result)

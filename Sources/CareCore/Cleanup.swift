@@ -9,6 +9,9 @@ public enum CleanupKind: String, CaseIterable, Codable, Sendable {
     case aiTemporaryFiles
 }
 
+/// Reports the number of files deleted in a cleanup candidate that contains a group of files.
+public typealias CleanupProgressHandler = @Sendable (_ completed: Int, _ total: Int) async -> Void
+
 public struct CleanupCandidate: Identifiable, Sendable {
     public let id: String
     public let kind: CleanupKind
@@ -272,13 +275,18 @@ public struct CleanupEngine: Sendable {
     }
 
     public func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?) async throws -> String {
+        try await clean(candidate, minimumAgeDays: minimumAgeDays, backupFolder: backupFolder, onProgress: nil)
+    }
+
+    public func clean(_ candidate: CleanupCandidate, minimumAgeDays: Int, backupFolder: URL?,
+                      onProgress: CleanupProgressHandler?) async throws -> String {
         let cutoff = try Self.cutoff(minimumAgeDays, kind: candidate.kind, now: Int(Date().timeIntervalSince1970))
         try Task.checkCancellation()
         switch candidate.source {
         case .none:
             throw CleanupError.changed
         case .rust(let batch):
-            return try DevelopmentCleanup(projectFolder).removeRustBatch(batch, cutoff: cutoff)
+            return try await DevelopmentCleanup(projectFolder).removeRustBatch(batch, cutoff: cutoff, onProgress: onProgress)
         case .worktree(let tree):
             return try worktrees(candidate.kind, minimumAgeDays: minimumAgeDays).remove(tree, cutoff: cutoff)
         case .ai(let batch):
